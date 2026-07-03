@@ -6,10 +6,8 @@ description = "Keyboard firmware written in Rust"
 edition = "2021"
 
 [dependencies]
-# RMK 0.8 configured to use its native async matrix logic
 rmk = { version = "0.8.0", default-features = false, features = ["esp32c3_ble", "log", "storage", "vial", "async_matrix"] }
 
-# Strictly pegged to the 0.22.0 stack so FlexPin traits automatically match
 esp-hal = { version = "0.22.0", features = ["esp32c3"] }
 esp-hal-embassy = { version = "0.5.0", features = ["esp32c3"] }
 esp-backtrace = { version = "0.14.0", features = ["esp32c3", "panic-handler", "println"] }
@@ -37,10 +35,8 @@ bench = false
 
 [profile.dev.package.esp-storage]
 opt-level = 3
-
 [profile.dev]
 opt-level = "s"
-
 [profile.release]
 codegen-units = 1
 debug = 2

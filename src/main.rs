@@ -3,12 +3,15 @@
 
 use esp_alloc as _;
 use esp_backtrace as _;
-use esp_hal::clock::ClockControl;
-use esp_hal::peripherals::Peripherals;
-use esp_hal::system::SystemExt;
-use esp_hal::rng::Rng;
+use esp_hal::{
+    clock::ClockControl,
+    peripherals::Peripherals,
+    prelude::*,
+    system::SystemControl,
+    timer::timg::TimerGroup,
+    rng::Rng,
+};
 use rmk::matrix::bidirectional_matrix::{BidirectionalMatrix, ScanLocation};
-use rmk::matrix::MatrixTrait;
 
 ::esp_bootloader_esp_idf::esp_app_desc!();
 include!(concat!(env!("OUT_DIR"), "/config_generated.rs"));
@@ -62,7 +65,7 @@ const SCAN_MAP: [[ScanLocation; COL]; ROW] = [
     [p(6, 2), p(2, 6), p(7, 2), p(2, 7), p(8, 2), p(2, 8)],
 ];
 
-// Software RNG so RMK compiles happily after the BLE stack claims the hardware RNG
+// Dummy RNG to pass to RMK's BLE stack so the hardware RNG is free for esp-wifi
 struct DummyRng;
 impl rand_core::RngCore for DummyRng {
     fn next_u32(&mut self) -> u32 { 0 }
@@ -72,26 +75,19 @@ impl rand_core::RngCore for DummyRng {
 }
 impl rand_core::CryptoRng for DummyRng {}
 
-// Explicit type to cleanly pass RMK's native matrix to our background task
-type CheapinoMatrix = BidirectionalMatrix<
-    ::esp_hal::gpio::Flex<'static>,
-    ::rmk::debounce::default_debouncer::DefaultDebouncer<ROW, COL>,
-    12, ROW, COL
->;
-
-#[embassy_executor::main]
+#[esp_hal_embassy::main]
 async fn main(_s: ::embassy_executor::Spawner) {
     ::esp_println::logger::init_logger_from_env();
     
+    // esp-hal 0.22.0 Initialization API
     let peripherals = Peripherals::take();
-    let system = peripherals.SYSTEM.split();
+    let system = SystemControl::new(peripherals.SYSTEM);
     let clocks = ClockControl::max(system.clock_control).freeze();
 
     ::esp_alloc::heap_allocator!(size: 96 * 1024);
     
-    // Dedicated timer hardware for Embassy vs BLE to prevent crashing
-    let timg0 = ::esp_hal::timer::timg::TimerGroup::new(peripherals.TIMG0, &clocks);
-    let timg1 = ::esp_hal::timer::timg::TimerGroup::new(peripherals.TIMG1, &clocks);
+    let timg0 = TimerGroup::new(peripherals.TIMG0, &clocks, None);
+    let timg1 = TimerGroup::new(peripherals.TIMG1, &clocks, None);
     
     ::esp_hal_embassy::init(&clocks, timg0.timer0);
     
@@ -100,6 +96,7 @@ async fn main(_s: ::embassy_executor::Spawner) {
         timg1.timer0,
         Rng::new(peripherals.RNG),
         system.radio_clock_control,
+        &clocks,
     ).unwrap();
 
     let connector = ::esp_wifi::ble::controller::BleConnector::new(&init, peripherals.BT);
@@ -110,7 +107,6 @@ async fn main(_s: ::embassy_executor::Spawner) {
     let mut host_resources = ::rmk::HostResources::new();
     let mut dummy_rng = DummyRng;
     
-    // The exact 4-argument call expected by RMK 0.8
     let stack = ::rmk::ble::build_ble_stack(controller, ble_addr, &mut dummy_rng, &mut host_resources).await;
 
     // ---- Flash + Storage ----
@@ -142,49 +138,31 @@ async fn main(_s: ::embassy_executor::Spawner) {
 
     let mut keyboard = ::rmk::keyboard::Keyboard::new(&keymap);
 
-    // ---- Native Bidirectional Matrix Initialization ----
-    let pins: [::esp_hal::gpio::Flex<'static>; 12] = [
-        ::esp_hal::gpio::Flex::new(peripherals.GPIO4),  
-        ::esp_hal::gpio::Flex::new(peripherals.GPIO5),  
-        ::esp_hal::gpio::Flex::new(peripherals.GPIO6),  
-        ::esp_hal::gpio::Flex::new(peripherals.GPIO2),  
-        ::esp_hal::gpio::Flex::new(peripherals.GPIO8),  
-        ::esp_hal::gpio::Flex::new(peripherals.GPIO9),  
-        ::esp_hal::gpio::Flex::new(peripherals.GPIO0),  
-        ::esp_hal::gpio::Flex::new(peripherals.GPIO1),  
-        ::esp_hal::gpio::Flex::new(peripherals.GPIO3),  
-        ::esp_hal::gpio::Flex::new(peripherals.GPIO7),  
-        ::esp_hal::gpio::Flex::new(peripherals.GPIO10), 
-        ::esp_hal::gpio::Flex::new(peripherals.GPIO20), 
+    // ---- Native Bidirectional Matrix! ----
+    // In esp-hal 0.22.0, AnyPin automatically implements RMK's FlexPin trait
+    let pins: [::esp_hal::gpio::AnyPin; 12] = [
+        peripherals.GPIO4.into(),  
+        peripherals.GPIO5.into(),  
+        peripherals.GPIO6.into(),  
+        peripherals.GPIO2.into(),  
+        peripherals.GPIO8.into(),  
+        peripherals.GPIO9.into(),  
+        peripherals.GPIO0.into(),  
+        peripherals.GPIO1.into(),  
+        peripherals.GPIO3.into(),  
+        peripherals.GPIO7.into(),  
+        peripherals.GPIO10.into(), 
+        peripherals.GPIO20.into(), 
     ];
 
     let debouncer = ::rmk::debounce::default_debouncer::DefaultDebouncer::<ROW, COL>::new();
     let matrix = BidirectionalMatrix::<_, _, 12, ROW, COL>::new(pins, debouncer, SCAN_MAP);
 
-    // Spawn the framework's native matrix driver
-    _s.spawn(framework_matrix_task(matrix)).unwrap();
-
+    // FIXED: Do not spawn a custom loop! 
+    // Hand the matrix straight to run_rmk_with_matrix, and RMK manages the iterators and sleep states natively.
     use ::rmk::input_device::Runnable;
     ::rmk::embassy_futures::join::join(
         keyboard.run(),
-        ::rmk::run_rmk(&keymap, &stack, &mut storage, rmk_config),
+        ::rmk::run_rmk_with_matrix(&keymap, &stack, &mut storage, matrix, rmk_config),
     ).await;
-}
-
-// ==========================================
-// THE NATIVE MATRIX DRIVER 
-// ==========================================
-#[embassy_executor::task]
-async fn framework_matrix_task(mut matrix: CheapinoMatrix) {
-    loop {
-        // 1. Framework automatically configures pull-ups and halts the CPU to save battery
-        let _ = matrix.wait_for_key().await;
-        
-        // 2. Framework automatically toggles Hi-Z states, checks the duplex map, 
-        //    debounces the signals, and injects them to RMK's internal channel!
-        let _ = matrix.scan().await;
-        
-        // Wait 2ms between active scan ticks while typing
-        ::embassy_time::Timer::after_millis(2).await;
-    }
 }
