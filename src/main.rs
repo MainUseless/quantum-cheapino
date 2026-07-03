@@ -3,11 +3,6 @@
 
 use esp_alloc as _;
 use esp_backtrace as _;
-use esp_hal::{
-    gpio::{Flex, InputConfig, Pull},
-    rng::Rng,
-    timer::timg::TimerGroup,
-};
 
 ::esp_bootloader_esp_idf::esp_app_desc!();
 include!(concat!(env!("OUT_DIR"), "/config_generated.rs"));
@@ -59,7 +54,7 @@ const SCAN_MAP: [[(usize, usize); COL]; ROW] = [
     [(6, 2), (2, 6), (7, 2), (2, 7), (8, 2), (2, 8)],
 ];
 
-// Software RNG so RMK compiles happily after esp_wifi claims the hardware RNG
+// RMK 0.8.2 trouble-host requires a strictly typed CryptoRng
 struct DummyRng;
 impl rand_core::RngCore for DummyRng {
     fn next_u32(&mut self) -> u32 { 0 }
@@ -69,28 +64,29 @@ impl rand_core::RngCore for DummyRng {
 }
 impl rand_core::CryptoRng for DummyRng {}
 
-#[esp_hal_embassy::main]
+#[esp_rtos::main]
 async fn main(_s: ::embassy_executor::Spawner) {
     ::esp_println::logger::init_logger_from_env();
-    
-    let config = ::esp_hal::Config::default().with_cpu_clock(::esp_hal::clock::CpuClock::max());
-    let peripherals = ::esp_hal::init(config);
+    let p = ::esp_hal::init(
+        ::esp_hal::Config::default()
+            .with_cpu_clock(::esp_hal::clock::CpuClock::_80MHz),
+    );
 
-    // 96KB heap retained so the BLE stack doesn't freeze
     ::esp_alloc::heap_allocator!(size: 96 * 1024);
     
-    let timg0 = TimerGroup::new(peripherals.TIMG0);
-    let timg1 = TimerGroup::new(peripherals.TIMG1);
+    let timg0 = ::esp_hal::timer::timg::TimerGroup::new(p.TIMG0);
+    let software_interrupt =
+        ::esp_hal::interrupt::software::SoftwareInterruptControl::new(p.SW_INTERRUPT);
+    ::esp_rtos::start(timg0.timer0, software_interrupt.software_interrupt0);
     
-    ::esp_hal_embassy::init(timg0.timer0);
-    
-    let init = ::esp_wifi::init(
-        timg1.timer0,
-        Rng::new(),
-        peripherals.RADIO_CLK,
-    ).unwrap();
+    let _trng_source = ::esp_hal::rng::TrngSource::new(p.RNG, p.ADC1);
 
-    let connector = ::esp_wifi::ble::controller::BleConnector::new(&init, peripherals.BT);
+    static RADIO: ::static_cell::StaticCell<::esp_radio::Controller<'static>> =
+        ::static_cell::StaticCell::new();
+    let radio = RADIO.init(::esp_radio::init().unwrap());
+    
+    let connector =
+        ::esp_radio::ble::controller::BleConnector::new(radio, p.BT, Default::default()).unwrap();
     let controller: ::bt_hci::controller::ExternalController<_, 64> =
         ::bt_hci::controller::ExternalController::new(connector);
     
@@ -98,9 +94,11 @@ async fn main(_s: ::embassy_executor::Spawner) {
     let mut host_resources = ::rmk::HostResources::new();
     let mut dummy_rng = DummyRng;
     
-    let stack = ::rmk::ble::build_ble_stack(controller, ble_addr, &mut dummy_rng, &mut host_resources).await;
+    // RMK 0.8.2 Stack Initialization
+    let stack =
+        ::rmk::ble::build_ble_stack(controller, ble_addr, &mut dummy_rng, &mut host_resources).await;
 
-    let flash = ::esp_storage::FlashStorage::new(peripherals.FLASH);
+    let flash = ::esp_storage::FlashStorage::new(p.FLASH);
     let flash = ::rmk::storage::async_flash_wrapper(flash);
     let storage_config = ::rmk::config::StorageConfig {
         start_addr: 0x3f0000,
@@ -108,7 +106,8 @@ async fn main(_s: ::embassy_executor::Spawner) {
         ..Default::default()
     };
 
-    let vial_config = ::rmk::config::VialConfig::new(VIAL_KEYBOARD_ID, VIAL_KEYBOARD_DEF, &[(0, 0), (1, 1)]);
+    let vial_config =
+        ::rmk::config::VialConfig::new(VIAL_KEYBOARD_ID, VIAL_KEYBOARD_DEF, &[(0, 0), (1, 1)]);
     let rmk_config = ::rmk::config::RmkConfig {
         vial_config,
         storage_config,
@@ -128,25 +127,26 @@ async fn main(_s: ::embassy_executor::Spawner) {
 
     let mut keyboard = ::rmk::keyboard::Keyboard::new(&keymap);
 
-    let pins: [Flex<'static>; 12] = [
-        Flex::new(peripherals.GPIO4),  
-        Flex::new(peripherals.GPIO5),  
-        Flex::new(peripherals.GPIO6),  
-        Flex::new(peripherals.GPIO2),  
-        Flex::new(peripherals.GPIO8),  
-        Flex::new(peripherals.GPIO9),  
-        Flex::new(peripherals.GPIO0),  
-        Flex::new(peripherals.GPIO1),  
-        Flex::new(peripherals.GPIO3),  
-        Flex::new(peripherals.GPIO7),  
-        Flex::new(peripherals.GPIO10), 
-        Flex::new(peripherals.GPIO20), 
+    let pins: [::esp_hal::gpio::Flex; 12] = [
+        ::esp_hal::gpio::Flex::new(p.GPIO4),  
+        ::esp_hal::gpio::Flex::new(p.GPIO5),  
+        ::esp_hal::gpio::Flex::new(p.GPIO6),  
+        ::esp_hal::gpio::Flex::new(p.GPIO2),  
+        ::esp_hal::gpio::Flex::new(p.GPIO8),  
+        ::esp_hal::gpio::Flex::new(p.GPIO9),  
+        ::esp_hal::gpio::Flex::new(p.GPIO0),  
+        ::esp_hal::gpio::Flex::new(p.GPIO1),  
+        ::esp_hal::gpio::Flex::new(p.GPIO3),  
+        ::esp_hal::gpio::Flex::new(p.GPIO7),  
+        ::esp_hal::gpio::Flex::new(p.GPIO10), 
+        ::esp_hal::gpio::Flex::new(p.GPIO20), 
     ];
 
-    static PINS: ::static_cell::StaticCell<[Flex<'static>; 12]> = ::static_cell::StaticCell::new();
+    static PINS: ::static_cell::StaticCell<[::esp_hal::gpio::Flex<'static>; 12]> = 
+        ::static_cell::StaticCell::new();
     let pins_ref = PINS.init(pins);
 
-    // Bypassing the trait mismatch completely by running your highly optimized custom matrix
+    // Spawning the custom scanner with the deep-sleep fix
     _s.spawn(scanner_task(pins_ref)).unwrap();
 
     use ::rmk::input_device::Runnable;
@@ -156,16 +156,13 @@ async fn main(_s: ::embassy_executor::Spawner) {
     ).await;
 }
 
-// ====================================================================
-// CUSTOM MATRIX ENGINE (Handles Scanning, Debouncing, and Deep Sleep)
-// ====================================================================
 #[embassy_executor::task]
-async fn scanner_task(pins: &'static mut [Flex<'static>; 12]) {
+async fn scanner_task(pins: &'static mut [::esp_hal::gpio::Flex<'static>; 12]) {
     bidirectional_scan(pins).await;
 }
 
 async fn full_scan(
-    pins: &mut [Flex<'_>; 12],
+    pins: &mut [::esp_hal::gpio::Flex<'_>; 12],
     debouncer: &mut ::rmk::debounce::default_debouncer::DefaultDebouncer<ROW, COL>,
     key_state: &mut [[::rmk::matrix::KeyState; COL]; ROW],
 ) -> bool {
@@ -174,7 +171,7 @@ async fn full_scan(
 
     for pin in pins.iter_mut() {
         pin.set_output_enable(false);
-        pin.apply_input_config(&InputConfig::default().with_pull(Pull::None));
+        pin.apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
         pin.set_input_enable(true);
     }
 
@@ -184,7 +181,7 @@ async fn full_scan(
             if out_idx == in_idx { continue; }
 
             pins[in_idx].apply_input_config(
-                &InputConfig::default().with_pull(Pull::Up),
+                &::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::Up),
             );
 
             pins[out_idx].set_input_enable(false);
@@ -195,9 +192,9 @@ async fn full_scan(
             let pressed = pins[in_idx].is_low();
 
             pins[out_idx].set_output_enable(false);
-            pins[out_idx].apply_input_config(&InputConfig::default().with_pull(Pull::None));
+            pins[out_idx].apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
             pins[out_idx].set_input_enable(true);
-            pins[in_idx].apply_input_config(&InputConfig::default().with_pull(Pull::None));
+            pins[in_idx].apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
 
             if pressed { any_pressed = true; }
 
@@ -210,7 +207,6 @@ async fn full_scan(
                 let event = ::rmk::event::KeyboardEvent::key(
                     row as u8, col as u8, key_state[row][col].pressed,
                 );
-                // Inject the event cleanly into RMK 0.8.2's core logic
                 ::rmk::channel::KEY_EVENT_CHANNEL.send(event).await;
             }
         }
@@ -218,10 +214,9 @@ async fn full_scan(
     any_pressed
 }
 
-/// ASYNC DEEP SLEEP: Halts the CPU via hardware edge-detection instead of busy-looping.
-/// This matches the exact zero-drain battery performance of RMK's native matrix.
-async fn interrupt_sleep(pins: &mut [Flex<'_>; 12]) {
-    let pull_up = InputConfig::default().with_pull(Pull::Up);
+/// ASYNC DEEP SLEEP: Perfectly split mutably so the borrow checker stays silent.
+async fn interrupt_sleep(pins: &mut [::esp_hal::gpio::Flex<'_>; 12]) {
+    let pull_up = ::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::Up);
     let (rows, cols) = pins.split_at_mut(6);
 
     for c in cols.iter_mut() {
@@ -237,13 +232,20 @@ async fn interrupt_sleep(pins: &mut [Flex<'_>; 12]) {
 
     ::embassy_time::Timer::after_millis(5).await;
 
+    // Destructure out exactly the 6 rows so we can await them independently
+    let (r0, rest) = rows.split_at_mut(1);
+    let (r1, rest) = rest.split_at_mut(1);
+    let (r2, rest) = rest.split_at_mut(1);
+    let (r3, rest) = rest.split_at_mut(1);
+    let (r4, r5) = rest.split_at_mut(1);
+
     use ::rmk::embassy_futures::select::select;
     let _ = select(
         select(
-            select(rows[0].wait_for_falling_edge(), rows[1].wait_for_falling_edge()),
-            select(rows[2].wait_for_falling_edge(), rows[3].wait_for_falling_edge()),
+            select(r0[0].wait_for_falling_edge(), r1[0].wait_for_falling_edge()),
+            select(r2[0].wait_for_falling_edge(), r3[0].wait_for_falling_edge()),
         ),
-        select(rows[4].wait_for_falling_edge(), rows[5].wait_for_falling_edge()),
+        select(r4[0].wait_for_falling_edge(), r5[0].wait_for_falling_edge()),
     ).await;
 
     for c in cols.iter_mut() {
@@ -253,7 +255,7 @@ async fn interrupt_sleep(pins: &mut [Flex<'_>; 12]) {
     }
 }
 
-async fn bidirectional_scan(pins: &mut [Flex<'_>; 12]) -> ! {
+async fn bidirectional_scan(pins: &mut [::esp_hal::gpio::Flex<'_>; 12]) -> ! {
     let mut debouncer = ::rmk::debounce::default_debouncer::DefaultDebouncer::<ROW, COL>::new();
     let mut key_state = [[::rmk::matrix::KeyState::new(); COL]; ROW];
     let mut idle_scans: u32 = 0;
