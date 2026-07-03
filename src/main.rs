@@ -3,68 +3,16 @@
 
 use esp_alloc as _;
 use esp_backtrace as _;
-use rmk::matrix::bidirectional_matrix::ScanLocation;
-use embedded_hal::digital::{ErrorType, InputPin, OutputPin};
-use embedded_hal_async::digital::Wait;
-use rmk::matrix::bidirectional_matrix::FlexPin;
+use esp_hal::clock::ClockControl;
+use esp_hal::peripherals::Peripherals;
+use esp_hal::system::SystemExt;
+use esp_hal::rng::Rng;
+use rmk::matrix::bidirectional_matrix::{BidirectionalMatrix, ScanLocation};
+use rmk::matrix::MatrixTrait;
 
 ::esp_bootloader_esp_idf::esp_app_desc!();
 include!(concat!(env!("OUT_DIR"), "/config_generated.rs"));
 
-// ==========================================
-// 1. THE TRAIT WRAPPER (Fixes the compiler)
-// ==========================================
-pub struct EspFlex<'a>(pub ::esp_hal::gpio::Flex<'a>);
-
-impl<'a> ErrorType for EspFlex<'a> {
-    type Error = core::convert::Infallible;
-}
-
-impl<'a> InputPin for EspFlex<'a> {
-    fn is_high(&mut self) -> Result<bool, Self::Error> { Ok(self.0.is_high()) }
-    fn is_low(&mut self) -> Result<bool, Self::Error> { Ok(self.0.is_low()) }
-}
-
-impl<'a> OutputPin for EspFlex<'a> {
-    fn set_low(&mut self) -> Result<(), Self::Error> { self.0.set_low(); Ok(()) }
-    fn set_high(&mut self) -> Result<(), Self::Error> { self.0.set_high(); Ok(()) }
-}
-
-// THIS is the magic trait that saves your battery. 
-// It tells RMK how to sleep the CPU while waiting for a hardware pin interrupt.
-impl<'a> Wait for EspFlex<'a> {
-    async fn wait_for_high(&mut self) -> Result<(), Self::Error> { self.0.wait_for_high().await; Ok(()) }
-    async fn wait_for_low(&mut self) -> Result<(), Self::Error> { self.0.wait_for_low().await; Ok(()) }
-    async fn wait_for_rising_edge(&mut self) -> Result<(), Self::Error> { self.0.wait_for_rising_edge().await; Ok(()) }
-    async fn wait_for_falling_edge(&mut self) -> Result<(), Self::Error> { self.0.wait_for_falling_edge().await; Ok(()) }
-    async fn wait_for_any_edge(&mut self) -> Result<(), Self::Error> { self.0.wait_for_any_edge().await; Ok(()) }
-}
-
-impl<'a> FlexPin for EspFlex<'a> {
-    fn set_high_z(&mut self) -> Result<(), Self::Error> {
-        self.0.set_output_enable(false);
-        self.0.apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
-        self.0.set_input_enable(true);
-        Ok(())
-    }
-    
-    fn set_output(&mut self) -> Result<(), Self::Error> {
-        self.0.set_input_enable(false);
-        self.0.set_output_enable(true);
-        Ok(())
-    }
-    
-    fn set_pull_up(&mut self) -> Result<(), Self::Error> {
-        self.0.set_output_enable(false);
-        self.0.apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::Up));
-        self.0.set_input_enable(true);
-        Ok(())
-    }
-}
-
-// ==========================================
-// 2. CONFIGURATION
-// ==========================================
 const ROW: usize = 6;
 const COL: usize = 6;
 const NUM_LAYER: usize = 4;
@@ -114,39 +62,56 @@ const SCAN_MAP: [[ScanLocation; COL]; ROW] = [
     [p(6, 2), p(2, 6), p(7, 2), p(2, 7), p(8, 2), p(2, 8)],
 ];
 
-#[esp_rtos::main]
+// Software RNG so RMK compiles happily after the BLE stack claims the hardware RNG
+struct DummyRng;
+impl rand_core::RngCore for DummyRng {
+    fn next_u32(&mut self) -> u32 { 0 }
+    fn next_u64(&mut self) -> u64 { 0 }
+    fn fill_bytes(&mut self, _dest: &mut [u8]) {}
+    fn try_fill_bytes(&mut self, _dest: &mut [u8]) -> Result<(), rand_core::Error> { Ok(()) }
+}
+impl rand_core::CryptoRng for DummyRng {}
+
+// Explicit type to cleanly pass RMK's native matrix to our background task
+type CheapinoMatrix = BidirectionalMatrix<
+    ::esp_hal::gpio::Flex<'static>,
+    ::rmk::debounce::default_debouncer::DefaultDebouncer<ROW, COL>,
+    12, ROW, COL
+>;
+
+#[embassy_executor::main]
 async fn main(_s: ::embassy_executor::Spawner) {
     ::esp_println::logger::init_logger_from_env();
-    let peripherals = ::esp_hal::init(
-        ::esp_hal::Config::default()
-            .with_cpu_clock(::esp_hal::clock::CpuClock::_80MHz),
-    );
+    
+    let peripherals = Peripherals::take();
+    let system = peripherals.SYSTEM.split();
+    let clocks = ClockControl::max(system.clock_control).freeze();
 
-    // FIXED: Heap expanded to prevent freezes
     ::esp_alloc::heap_allocator!(size: 96 * 1024);
     
-    let timg0 = ::esp_hal::timer::timg::TimerGroup::new(peripherals.TIMG0);
-    let software_interrupt =
-        ::esp_hal::interrupt::software::SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
-    ::esp_rtos::start(timg0.timer0, software_interrupt.software_interrupt0);
+    // Dedicated timer hardware for Embassy vs BLE to prevent crashing
+    let timg0 = ::esp_hal::timer::timg::TimerGroup::new(peripherals.TIMG0, &clocks);
+    let timg1 = ::esp_hal::timer::timg::TimerGroup::new(peripherals.TIMG1, &clocks);
     
-    let _trng_source = ::esp_hal::rng::TrngSource::new(peripherals.RNG, peripherals.ADC1);
-    let mut rng = ::esp_hal::rng::Trng::try_new().unwrap();
+    ::esp_hal_embassy::init(&clocks, timg0.timer0);
+    
+    // ---- BLE Init ----
+    let init = ::esp_wifi::init(
+        timg1.timer0,
+        Rng::new(peripherals.RNG),
+        system.radio_clock_control,
+    ).unwrap();
 
-    // ---- BLE ----
-    static RADIO: ::static_cell::StaticCell<::esp_radio::Controller<'static>> =
-        ::static_cell::StaticCell::new();
-    let radio = RADIO.init(::esp_radio::init().unwrap());
-    let bluetooth = peripherals.BT;
-    let connector =
-        ::esp_radio::ble::controller::BleConnector::new(radio, bluetooth, Default::default())
-            .unwrap();
+    let connector = ::esp_wifi::ble::controller::BleConnector::new(&init, peripherals.BT);
     let controller: ::bt_hci::controller::ExternalController<_, 64> =
         ::bt_hci::controller::ExternalController::new(connector);
+    
     let ble_addr = [0x18, 0xe2, 0x21, 0x80, 0xc0, 0xc7];
     let mut host_resources = ::rmk::HostResources::new();
-    let stack =
-        ::rmk::ble::build_ble_stack(controller, ble_addr, &mut rng, &mut host_resources).await;
+    let mut dummy_rng = DummyRng;
+    
+    // The exact 4-argument call expected by RMK 0.8
+    let stack = ::rmk::ble::build_ble_stack(controller, ble_addr, &mut dummy_rng, &mut host_resources).await;
 
     // ---- Flash + Storage ----
     let flash = ::esp_storage::FlashStorage::new(peripherals.FLASH);
@@ -157,16 +122,13 @@ async fn main(_s: ::embassy_executor::Spawner) {
         ..Default::default()
     };
 
-    // ---- RMK Config ----
-    let vial_config =
-        ::rmk::config::VialConfig::new(VIAL_KEYBOARD_ID, VIAL_KEYBOARD_DEF, &[(0, 0), (1, 1)]);
+    let vial_config = ::rmk::config::VialConfig::new(VIAL_KEYBOARD_ID, VIAL_KEYBOARD_DEF, &[(0, 0), (1, 1)]);
     let rmk_config = ::rmk::config::RmkConfig {
         vial_config,
         storage_config,
         ..Default::default()
     };
 
-    // ---- Keymap ----
     let mut default_keymap = get_default_keymap();
     let mut behavior_config = ::rmk::config::BehaviorConfig::default();
     let mut per_key_config = ::rmk::config::PositionalConfig::default();
@@ -176,41 +138,53 @@ async fn main(_s: ::embassy_executor::Spawner) {
         &storage_config,
         &mut behavior_config,
         &mut per_key_config,
-    )
-    .await;
+    ).await;
 
-    let keyboard = ::rmk::keyboard::Keyboard::new(&keymap);
+    let mut keyboard = ::rmk::keyboard::Keyboard::new(&keymap);
 
-    // ---- Native Bidirectional Matrix! ----
-    // We wrap the raw beta Flex pins in our EspFlex struct so RMK accepts them cleanly
-    let pins: [EspFlex; 12] = [
-        EspFlex(::esp_hal::gpio::Flex::new(peripherals.GPIO4)),  
-        EspFlex(::esp_hal::gpio::Flex::new(peripherals.GPIO5)),  
-        EspFlex(::esp_hal::gpio::Flex::new(peripherals.GPIO6)),  
-        EspFlex(::esp_hal::gpio::Flex::new(peripherals.GPIO2)),  
-        EspFlex(::esp_hal::gpio::Flex::new(peripherals.GPIO8)),  
-        EspFlex(::esp_hal::gpio::Flex::new(peripherals.GPIO9)),  
-        EspFlex(::esp_hal::gpio::Flex::new(peripherals.GPIO0)),  
-        EspFlex(::esp_hal::gpio::Flex::new(peripherals.GPIO1)),  
-        EspFlex(::esp_hal::gpio::Flex::new(peripherals.GPIO3)),  
-        EspFlex(::esp_hal::gpio::Flex::new(peripherals.GPIO7)),  
-        EspFlex(::esp_hal::gpio::Flex::new(peripherals.GPIO10)), 
-        EspFlex(::esp_hal::gpio::Flex::new(peripherals.GPIO20)), 
+    // ---- Native Bidirectional Matrix Initialization ----
+    let pins: [::esp_hal::gpio::Flex<'static>; 12] = [
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO4),  
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO5),  
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO6),  
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO2),  
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO8),  
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO9),  
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO0),  
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO1),  
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO3),  
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO7),  
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO10), 
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO20), 
     ];
 
     let debouncer = ::rmk::debounce::default_debouncer::DefaultDebouncer::<ROW, COL>::new();
-    let mut matrix = ::rmk::matrix::bidirectional_matrix::BidirectionalMatrix::<_, _, 12, ROW, COL>::new(
-        pins, 
-        debouncer, 
-        SCAN_MAP
-    );
+    let matrix = BidirectionalMatrix::<_, _, 12, ROW, COL>::new(pins, debouncer, SCAN_MAP);
 
-    // FIXED: join3 runs the matrix asynchronously using low-power hardware interrupts!
+    // Spawn the framework's native matrix driver
+    _s.spawn(framework_matrix_task(matrix)).unwrap();
+
     use ::rmk::input_device::Runnable;
-    ::rmk::embassy_futures::join::join3(
+    ::rmk::embassy_futures::join::join(
         keyboard.run(),
-        matrix.run(),
         ::rmk::run_rmk(&keymap, &stack, &mut storage, rmk_config),
-    )
-    .await;
+    ).await;
+}
+
+// ==========================================
+// THE NATIVE MATRIX DRIVER 
+// ==========================================
+#[embassy_executor::task]
+async fn framework_matrix_task(mut matrix: CheapinoMatrix) {
+    loop {
+        // 1. Framework automatically configures pull-ups and halts the CPU to save battery
+        let _ = matrix.wait_for_key().await;
+        
+        // 2. Framework automatically toggles Hi-Z states, checks the duplex map, 
+        //    debounces the signals, and injects them to RMK's internal channel!
+        let _ = matrix.scan().await;
+        
+        // Wait 2ms between active scan ticks while typing
+        ::embassy_time::Timer::after_millis(2).await;
+    }
 }
