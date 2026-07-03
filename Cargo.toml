@@ -6,13 +6,11 @@ description = "Keyboard firmware written in Rust"
 edition = "2021"
 
 [dependencies]
-rmk = { version = "0.8.2", default-features = false, features = ["esp32c3_ble", "log", "storage", "vial", "async_matrix"] }
+# RMK 0.8.2 for the stable trouble-host BLE engine
+rmk = { version = "0.8.2", default-features = false, features = ["esp32c3_ble", "log", "storage", "vial"] }
 
-# Standard v1.0 traits to bridge the pins
-embedded-hal = "1.0.0"
-embedded-hal-async = "1.0.0"
-
-esp-hal = { version = "1.0.0", features = ["esp32c3", "unstable", "async"] }
+# The modern esp-hal 1.0.0 stack
+esp-hal = { version = "1.0.0", features = ["esp32c3", "unstable"] }
 esp-hal-embassy = { version = "0.6.0", features = ["esp32c3"] }
 esp-backtrace = { version = "0.15.0", features = ["esp32c3", "panic-handler", "println"] }
 esp-storage = { version = "0.5.0", features = ["esp32c3", "nor-flash"] }

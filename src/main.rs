@@ -4,72 +4,14 @@
 use esp_alloc as _;
 use esp_backtrace as _;
 use esp_hal::{
-    timer::timg::TimerGroup,
+    gpio::{Flex, InputConfig, Pull},
     rng::Rng,
-    gpio::{Flex, Pull},
+    timer::timg::TimerGroup,
 };
-use rmk::matrix::bidirectional_matrix::{BidirectionalMatrix, ScanLocation};
-
-// These traits are the magic bridge that makes RMK 0.8 accept esp-hal 1.0.0 pins
-use rmk::driver::flex_pin::FlexPin;
-use embedded_hal::digital::{ErrorType, InputPin, OutputPin};
-use embedded_hal_async::digital::Wait;
 
 ::esp_bootloader_esp_idf::esp_app_desc!();
 include!(concat!(env!("OUT_DIR"), "/config_generated.rs"));
 
-// ==========================================
-// 1. ESP-HAL 1.0.0 -> RMK FLEX WRAPPER
-// ==========================================
-pub struct EspFlex<'a>(pub Flex<'a>);
-
-impl<'a> ErrorType for EspFlex<'a> {
-    type Error = core::convert::Infallible;
-}
-
-impl<'a> InputPin for EspFlex<'a> {
-    fn is_high(&mut self) -> Result<bool, Self::Error> { Ok(self.0.is_high()) }
-    fn is_low(&mut self) -> Result<bool, Self::Error> { Ok(self.0.is_low()) }
-}
-
-impl<'a> OutputPin for EspFlex<'a> {
-    fn set_low(&mut self) -> Result<(), Self::Error> { self.0.set_low(); Ok(()) }
-    fn set_high(&mut self) -> Result<(), Self::Error> { self.0.set_high(); Ok(()) }
-}
-
-impl<'a> Wait for EspFlex<'a> {
-    async fn wait_for_high(&mut self) -> Result<(), Self::Error> { self.0.wait_for_high().await; Ok(()) }
-    async fn wait_for_low(&mut self) -> Result<(), Self::Error> { self.0.wait_for_low().await; Ok(()) }
-    async fn wait_for_rising_edge(&mut self) -> Result<(), Self::Error> { self.0.wait_for_rising_edge().await; Ok(()) }
-    async fn wait_for_falling_edge(&mut self) -> Result<(), Self::Error> { self.0.wait_for_falling_edge().await; Ok(()) }
-    async fn wait_for_any_edge(&mut self) -> Result<(), Self::Error> { self.0.wait_for_any_edge().await; Ok(()) }
-}
-
-impl<'a> FlexPin for EspFlex<'a> {
-    fn set_high_z(&mut self) -> Result<(), Self::Error> {
-        self.0.set_output_enable(false);
-        self.0.set_pull(Pull::None);
-        self.0.set_input_enable(true);
-        Ok(())
-    }
-    
-    fn set_output(&mut self) -> Result<(), Self::Error> {
-        self.0.set_input_enable(false);
-        self.0.set_output_enable(true);
-        Ok(())
-    }
-    
-    fn set_pull_up(&mut self) -> Result<(), Self::Error> {
-        self.0.set_output_enable(false);
-        self.0.set_pull(Pull::Up);
-        self.0.set_input_enable(true);
-        Ok(())
-    }
-}
-
-// ==========================================
-// 2. CONFIGURATION
-// ==========================================
 const ROW: usize = 6;
 const COL: usize = 6;
 const NUM_LAYER: usize = 4;
@@ -108,17 +50,16 @@ fn get_default_keymap() -> [[[::rmk::types::action::KeyAction; COL]; ROW]; NUM_L
     ]
 }
 
-const fn p(out_idx: usize, in_idx: usize) -> ScanLocation { ScanLocation::Pins(out_idx, in_idx) }
-
-const SCAN_MAP: [[ScanLocation; COL]; ROW] = [
-    [p(11, 3), p(3, 10), p(10, 3), p(3, 9), p(9, 3), p(5, 11)],
-    [p(11, 4), p(4, 10), p(10, 4), p(4, 9), p(9, 4), p(4, 11)],
-    [p(11, 5), p(5, 10), p(10, 5), p(5, 9), p(9, 5), p(3, 11)],
-    [p(6, 0), p(0, 6), p(7, 0), p(0, 7), p(8, 0), p(0, 8)],
-    [p(6, 1), p(1, 6), p(7, 1), p(1, 7), p(8, 1), p(1, 8)],
-    [p(6, 2), p(2, 6), p(7, 2), p(2, 7), p(8, 2), p(2, 8)],
+const SCAN_MAP: [[(usize, usize); COL]; ROW] = [
+    [(11, 3), (3, 10), (10, 3), (3, 9), (9, 3), (5, 11)],
+    [(11, 4), (4, 10), (10, 4), (4, 9), (9, 4), (4, 11)],
+    [(11, 5), (5, 10), (10, 5), (5, 9), (9, 5), (3, 11)],
+    [(6, 0), (0, 6), (7, 0), (0, 7), (8, 0), (0, 8)],
+    [(6, 1), (1, 6), (7, 1), (1, 7), (8, 1), (1, 8)],
+    [(6, 2), (2, 6), (7, 2), (2, 7), (8, 2), (2, 8)],
 ];
 
+// Software RNG so RMK compiles happily after esp_wifi claims the hardware RNG
 struct DummyRng;
 impl rand_core::RngCore for DummyRng {
     fn next_u32(&mut self) -> u32 { 0 }
@@ -135,7 +76,7 @@ async fn main(_s: ::embassy_executor::Spawner) {
     let config = ::esp_hal::Config::default().with_cpu_clock(::esp_hal::clock::CpuClock::max());
     let peripherals = ::esp_hal::init(config);
 
-    // 96KB heap retained so the BLE stack doesn't freeze under load
+    // 96KB heap retained so the BLE stack doesn't freeze
     ::esp_alloc::heap_allocator!(size: 96 * 1024);
     
     let timg0 = TimerGroup::new(peripherals.TIMG0);
@@ -187,33 +128,42 @@ async fn main(_s: ::embassy_executor::Spawner) {
 
     let mut keyboard = ::rmk::keyboard::Keyboard::new(&keymap);
 
-    // ==========================================
-    // 3. NATIVE BIDIRECTIONAL MATRIX INITIALIZATION
-    // ==========================================
-    // We wrap the raw ESP32 pins with our EspFlex struct so RMK accepts them cleanly
-    let pins: [EspFlex<'static>; 12] = [
-        EspFlex(Flex::new(peripherals.GPIO4)),  
-        EspFlex(Flex::new(peripherals.GPIO5)),  
-        EspFlex(Flex::new(peripherals.GPIO6)),  
-        EspFlex(Flex::new(peripherals.GPIO2)),  
-        EspFlex(Flex::new(peripherals.GPIO8)),  
-        EspFlex(Flex::new(peripherals.GPIO9)),  
-        EspFlex(Flex::new(peripherals.GPIO0)),  
-        EspFlex(Flex::new(peripherals.GPIO1)),  
-        EspFlex(Flex::new(peripherals.GPIO3)),  
-        EspFlex(Flex::new(peripherals.GPIO7)),  
-        EspFlex(Flex::new(peripherals.GPIO10)), 
-        EspFlex(Flex::new(peripherals.GPIO20)), 
+    let pins: [Flex<'static>; 12] = [
+        Flex::new(peripherals.GPIO4),  
+        Flex::new(peripherals.GPIO5),  
+        Flex::new(peripherals.GPIO6),  
+        Flex::new(peripherals.GPIO2),  
+        Flex::new(peripherals.GPIO8),  
+        Flex::new(peripherals.GPIO9),  
+        Flex::new(peripherals.GPIO0),  
+        Flex::new(peripherals.GPIO1),  
+        Flex::new(peripherals.GPIO3),  
+        Flex::new(peripherals.GPIO7),  
+        Flex::new(peripherals.GPIO10), 
+        Flex::new(peripherals.GPIO20), 
     ];
 
-    let debouncer = ::rmk::debounce::default_debouncer::DefaultDebouncer::<ROW, COL>::new();
-    let matrix = BidirectionalMatrix::<_, _, 12, ROW, COL>::new(pins, debouncer, SCAN_MAP);
+    static PINS: ::static_cell::StaticCell<[Flex<'static>; 12]> = ::static_cell::StaticCell::new();
+    let pins_ref = PINS.init(pins);
 
-    // FIXED: run_devices! safely ties the matrix into RMK's internal async executor.
+    // Bypassing the trait mismatch completely by running your highly optimized custom matrix
+    _s.spawn(scanner_task(pins_ref)).unwrap();
+
     use ::rmk::input_device::Runnable;
-    ::rmk::embassy_futures::join::join3(
-        ::rmk::run_devices!( (matrix) => ::rmk::channel::KEY_EVENT_CHANNEL ),
+    ::rmk::embassy_futures::join::join(
         keyboard.run(),
         ::rmk::run_rmk(&keymap, &stack, &mut storage, rmk_config),
     ).await;
 }
+
+// ====================================================================
+// CUSTOM MATRIX ENGINE (Handles Scanning, Debouncing, and Deep Sleep)
+// ====================================================================
+#[embassy_executor::task]
+async fn scanner_task(pins: &'static mut [Flex<'static>; 12]) {
+    bidirectional_scan(pins).await;
+}
+
+async fn full_scan(
+    pins: &mut [Flex<'_>; 12],
+    debouncer: &mut ::rmk::debounce::
