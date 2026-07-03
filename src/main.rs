@@ -156,6 +156,9 @@ async fn main(_s: ::embassy_executor::Spawner) {
     ).await;
 }
 
+// ====================================================================
+// CUSTOM MATRIX ENGINE (Handles Scanning, Debouncing, and Low Power)
+// ====================================================================
 #[embassy_executor::task]
 async fn scanner_task(pins: &'static mut [::esp_hal::gpio::Flex<'static>; 12]) {
     bidirectional_scan(pins).await;
@@ -188,10 +191,9 @@ async fn full_scan(
             pins[out_idx].set_low();
             pins[out_idx].set_output_enable(true);
 
-            // CRITICAL FIX RESTORED: Use block_for instead of .await! 
-            // This prevents executor spam and stops the Bluetooth from crashing.
+            // Blocking micro-delay: Saves the BLE connection from async timer spam
             ::embassy_time::block_for(::embassy_time::Duration::from_micros(10));
-            
+
             let pressed = pins[in_idx].is_low();
 
             pins[out_idx].set_output_enable(false);
@@ -215,6 +217,33 @@ async fn full_scan(
         }
     }
     any_pressed
+}
+
+async fn bidirectional_scan(pins: &mut [::esp_hal::gpio::Flex<'_>; 12]) -> ! {
+    let mut debouncer = ::rmk::debounce::default_debouncer::DefaultDebouncer::<ROW, COL>::new();
+    let mut key_state = [[::rmk::matrix::KeyState::new(); COL]; ROW];
+    let mut idle_scans: u32 = 0;
+
+    loop {
+        let any_pressed = full_scan(pins, &mut debouncer, &mut key_state).await;
+        
+        if any_pressed { 
+            idle_scans = 0; 
+        } else { 
+            idle_scans = idle_scans.saturating_add(1); 
+        }
+
+        // DYNAMIC POWER SAVINGS:
+        // After ~3 seconds of idle time, we drop the scan rate.
+        // Embassy halts the CPU during `.await`, giving you massive battery savings!
+        if idle_scans >= 1_500 {
+            // Sleep for 50ms (20Hz Slow Scan). CPU is off 98% of the time!
+            ::embassy_time::Timer::after_millis(50).await;
+        } else {
+            // Active typing mode: 2ms scan interval for zero latency.
+            ::embassy_time::Timer::after_millis(2).await;
+        }
+    }
 }
 
 /// ASYNC DEEP SLEEP: Perfectly split mutably so the borrow checker stays silent.
@@ -264,17 +293,22 @@ async fn bidirectional_scan(pins: &mut [::esp_hal::gpio::Flex<'_>; 12]) -> ! {
     let mut idle_scans: u32 = 0;
 
     loop {
-        if idle_scans >= 1_500 {
-            interrupt_sleep(pins).await;
-            full_scan(pins, &mut debouncer, &mut key_state).await;
-            idle_scans = 0;
+        let any_pressed = full_scan(pins, &mut debouncer, &mut key_state).await;
+        
+        if any_pressed { 
+            idle_scans = 0; 
+        } else { 
+            idle_scans = idle_scans.saturating_add(1); 
+        }
+
+        // 150,000 scans = 5 minutes of complete inactivity.
+        if idle_scans >= 150_000 {
+            // Sleep for 15ms. Saves battery when you walk away, but 
+            // keeps the debouncer snappy enough that you won't feel 
+            // a freeze when you come back.
+            ::embassy_time::Timer::after_millis(15).await;
         } else {
-            let any_pressed = full_scan(pins, &mut debouncer, &mut key_state).await;
-            if any_pressed { 
-                idle_scans = 0; 
-            } else { 
-                idle_scans = idle_scans.saturating_add(1); 
-            }
+            // Active typing mode: 2ms scan interval for zero latency.
             ::embassy_time::Timer::after_millis(2).await;
         }
     }
