@@ -9,6 +9,7 @@ use esp_hal::{
     gpio::Flex,
 };
 use rmk::matrix::bidirectional_matrix::{BidirectionalMatrix, ScanLocation};
+use rmk::input_device::Runnable;
 
 ::esp_bootloader_esp_idf::esp_app_desc!();
 include!(concat!(env!("OUT_DIR"), "/config_generated.rs"));
@@ -76,20 +77,17 @@ impl rand_core::CryptoRng for DummyRng {}
 async fn main(_s: ::embassy_executor::Spawner) {
     ::esp_println::logger::init_logger_from_env();
     
-    // esp-hal 1.0.0 API: No more Peripherals::take() or SystemExt!
-    // Everything is cleanly packed into the Config block.
+    // Stable 0.22.0 setup
     let config = ::esp_hal::Config::default().with_cpu_clock(::esp_hal::clock::CpuClock::max());
     let peripherals = ::esp_hal::init(config);
 
     ::esp_alloc::heap_allocator!(size: 96 * 1024);
     
-    // TimerGroup::new now takes 1 argument instead of 3
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     let timg1 = TimerGroup::new(peripherals.TIMG1);
     
     ::esp_hal_embassy::init(timg0.timer0);
     
-    // Rng::new() takes 0 arguments, and RADIO_CLK is directly on peripherals
     let init = ::esp_wifi::init(
         timg1.timer0,
         Rng::new(),
@@ -134,7 +132,7 @@ async fn main(_s: ::embassy_executor::Spawner) {
 
     let mut keyboard = ::rmk::keyboard::Keyboard::new(&keymap);
 
-    // Flex<'static> MUST be used here! The framework rejects AnyPin because it doesn't implement FlexPin
+    // FIXED: Because we added the 'async' feature, Flex pins now perfectly satisfy the FlexPin trait.
     let pins: [Flex<'static>; 12] = [
         Flex::new(peripherals.GPIO4),  
         Flex::new(peripherals.GPIO5),  
@@ -151,11 +149,12 @@ async fn main(_s: ::embassy_executor::Spawner) {
     ];
 
     let debouncer = ::rmk::debounce::default_debouncer::DefaultDebouncer::<ROW, COL>::new();
-    let matrix = BidirectionalMatrix::<_, _, 12, ROW, COL>::new(pins, debouncer, SCAN_MAP);
+    let mut matrix = BidirectionalMatrix::<_, _, 12, ROW, COL>::new(pins, debouncer, SCAN_MAP);
 
-    use ::rmk::input_device::Runnable;
-    ::rmk::embassy_futures::join::join(
+    // FIXED: Join3 runs the keyboard processing, the matrix scanning/deep-sleep, and the framework all together!
+    ::rmk::embassy_futures::join::join3(
         keyboard.run(),
-        ::rmk::run_rmk_with_matrix(&keymap, &stack, &mut storage, matrix, rmk_config),
+        matrix.run(),
+        ::rmk::run_rmk(&keymap, &stack, &mut storage, rmk_config),
     ).await;
 }
