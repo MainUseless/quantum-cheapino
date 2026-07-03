@@ -50,52 +50,60 @@ fn get_default_keymap() -> [[[::rmk::types::action::KeyAction; COL]; ROW]; NUM_L
     ]
 }
 
-// Map the matrix directly into RMK's native ScanLocation enum
-const P: fn(usize, usize) -> ScanLocation = ScanLocation::Pins;
+// FIXED: Converted to a `const fn` so the compiler allows it in static scope
+const fn p(out_idx: usize, in_idx: usize) -> ScanLocation { 
+    ScanLocation::Pins(out_idx, in_idx) 
+}
+
 const SCAN_MAP: [[ScanLocation; COL]; ROW] = [
-    [P(11, 3), P(3, 10), P(10, 3), P(3, 9), P(9, 3), P(5, 11)],
-    [P(11, 4), P(4, 10), P(10, 4), P(4, 9), P(9, 4), P(4, 11)],
-    [P(11, 5), P(5, 10), P(10, 5), P(5, 9), P(9, 5), P(3, 11)],
-    [P(6, 0), P(0, 6), P(7, 0), P(0, 7), P(8, 0), P(0, 8)],
-    [P(6, 1), P(1, 6), P(7, 1), P(1, 7), P(8, 1), P(1, 8)],
-    [P(6, 2), P(2, 6), P(7, 2), P(2, 7), P(8, 2), P(2, 8)],
+    [p(11, 3), p(3, 10), p(10, 3), p(3, 9), p(9, 3), p(5, 11)],
+    [p(11, 4), p(4, 10), p(10, 4), p(4, 9), p(9, 4), p(4, 11)],
+    [p(11, 5), p(5, 10), p(10, 5), p(5, 9), p(9, 5), p(3, 11)],
+    [p(6, 0), p(0, 6), p(7, 0), p(0, 7), p(8, 0), p(0, 8)],
+    [p(6, 1), p(1, 6), p(7, 1), p(1, 7), p(8, 1), p(1, 8)],
+    [p(6, 2), p(2, 6), p(7, 2), p(2, 7), p(8, 2), p(2, 8)],
 ];
 
 #[esp_hal_embassy::main]
 async fn main(_s: ::embassy_executor::Spawner) {
     ::esp_println::logger::init_logger_from_env();
     
-    let p = ::esp_hal::init(
+    let peripherals = ::esp_hal::init(
         ::esp_hal::Config::default()
             .with_cpu_clock(::esp_hal::clock::CpuClock::_80MHz),
     );
 
-    // FIXED: Sufficient heap allocated for esp-wifi v0.14 BLE stability
     ::esp_alloc::heap_allocator!(size: 96 * 1024);
     
-    let timg0 = ::esp_hal::timer::timg::TimerGroup::new(p.TIMG0);
+    // FIXED: Split to timg0 and timg1 so Embassy and WiFi don't fight over the same timer
+    let timg0 = ::esp_hal::timer::timg::TimerGroup::new(peripherals.TIMG0);
+    let timg1 = ::esp_hal::timer::timg::TimerGroup::new(peripherals.TIMG1);
+    
     ::esp_hal_embassy::init(timg0.timer0);
     
-    let _trng_source = ::esp_hal::rng::TrngSource::new(p.RNG, p.ADC1);
-    let mut rng = ::esp_hal::rng::Trng::try_new().unwrap();
-
+    let _trng_source = ::esp_hal::rng::TrngSource::new(peripherals.RNG, peripherals.ADC1);
+    
     // ---- BLE Initialization ----
     let init = ::esp_wifi::init(
-        timg0.timer1, 
-        rng, 
-        p.RADIO_CLK, 
+        timg1.timer0, 
+        ::esp_hal::rng::Trng::try_new().unwrap(), 
+        peripherals.RADIO_CLK, 
     ).unwrap();
 
-    let connector = ::esp_wifi::ble::controller::BleConnector::new(&init, p.BT);
+    let connector = ::esp_wifi::ble::controller::BleConnector::new(&init, peripherals.BT);
     let controller: ::bt_hci::controller::ExternalController<_, 64> =
         ::bt_hci::controller::ExternalController::new(connector);
+    
     let ble_addr = [0x18, 0xe2, 0x21, 0x80, 0xc0, 0xc7];
     let mut host_resources = ::rmk::HostResources::new();
+    
+    // FIXED: Properly passed a fresh &mut rng so the trait bounds are satisfied
+    let mut ble_rng = ::esp_hal::rng::Trng::try_new().unwrap();
     let stack =
-        ::rmk::ble::build_ble_stack(controller, ble_addr, &mut host_resources).await;
+        ::rmk::ble::build_ble_stack(controller, ble_addr, &mut ble_rng, &mut host_resources).await;
 
     // ---- Flash + Storage ----
-    let flash = ::esp_storage::FlashStorage::new(p.FLASH);
+    let flash = ::esp_storage::FlashStorage::new(peripherals.FLASH);
     let flash = ::rmk::storage::async_flash_wrapper(flash);
     let storage_config = ::rmk::config::StorageConfig {
         start_addr: 0x3f0000,
@@ -129,34 +137,32 @@ async fn main(_s: ::embassy_executor::Spawner) {
 
     // ---- Native Bidirectional Matrix ----
     let pins: [::esp_hal::gpio::Flex; 12] = [
-        ::esp_hal::gpio::Flex::new(p.GPIO4),  
-        ::esp_hal::gpio::Flex::new(p.GPIO5),  
-        ::esp_hal::gpio::Flex::new(p.GPIO6),  
-        ::esp_hal::gpio::Flex::new(p.GPIO2),  
-        ::esp_hal::gpio::Flex::new(p.GPIO8),  
-        ::esp_hal::gpio::Flex::new(p.GPIO9),  
-        ::esp_hal::gpio::Flex::new(p.GPIO0),  
-        ::esp_hal::gpio::Flex::new(p.GPIO1),  
-        ::esp_hal::gpio::Flex::new(p.GPIO3),  
-        ::esp_hal::gpio::Flex::new(p.GPIO7),  
-        ::esp_hal::gpio::Flex::new(p.GPIO10), 
-        ::esp_hal::gpio::Flex::new(p.GPIO20), 
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO4),  
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO5),  
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO6),  
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO2),  
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO8),  
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO9),  
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO0),  
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO1),  
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO3),  
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO7),  
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO10), 
+        ::esp_hal::gpio::Flex::new(peripherals.GPIO20), 
     ];
 
     let debouncer = ::rmk::debounce::default_debouncer::DefaultDebouncer::<ROW, COL>::new();
-    let mut matrix = ::rmk::matrix::bidirectional_matrix::BidirectionalMatrix::<_, _, 12, ROW, COL>::new(
+    let matrix = ::rmk::matrix::bidirectional_matrix::BidirectionalMatrix::<_, _, 12, ROW, COL>::new(
         pins, 
         debouncer, 
         SCAN_MAP
     );
 
-    // We join the keyboard loop, the matrix scanner, and the RMK framework instance. 
-    // The BidirectionalMatrix implements `Runnable`, meaning it manages its own async loop, debouncing, and sleep.
+    // FIXED: Passed `matrix` natively into run_rmk_with_matrix instead of blindly `.run()`ing it
     use ::rmk::input_device::Runnable;
-    ::rmk::embassy_futures::join::join3(
+    ::rmk::embassy_futures::join::join(
         keyboard.run(),
-        matrix.run(),
-        ::rmk::run_rmk(&keymap, &stack, &mut storage, rmk_config),
+        ::rmk::run_rmk_with_matrix(&keymap, &stack, &mut storage, matrix, rmk_config),
     )
     .await;
 }
