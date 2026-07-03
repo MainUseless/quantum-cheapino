@@ -188,7 +188,10 @@ async fn full_scan(
             pins[out_idx].set_low();
             pins[out_idx].set_output_enable(true);
 
-            ::embassy_time::Timer::after_micros(10).await;
+            // FIXED: Blocking micro-delay. No more async timer spam!
+            // This prevents the executor from thrashing and saves the BLE connection.
+            ::embassy_time::block_for(::embassy_time::Duration::from_micros(10));
+            
             let pressed = pins[in_idx].is_low();
 
             pins[out_idx].set_output_enable(false);
@@ -207,6 +210,7 @@ async fn full_scan(
                 let event = ::rmk::event::KeyboardEvent::key(
                     row as u8, col as u8, key_state[row][col].pressed,
                 );
+                // We only await here when a key actually changes state, which is perfectly safe!
                 ::rmk::channel::KEY_EVENT_CHANNEL.send(event).await;
             }
         }
