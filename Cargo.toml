@@ -6,22 +6,8 @@ description = "Keyboard firmware written in Rust"
 edition = "2021"
 
 [dependencies]
-rmk = { version = "0.8.2", default-features = false, features = ["esp32c3_ble", "log", "storage", "vial", "async_matrix"] }
-
-# FIXED: Added the "async" feature so FlexPin traits are satisfied!
-esp-hal = { version = "0.22.0", features = ["esp32c3", "async"] }
-esp-hal-embassy = { version = "0.5.0", features = ["esp32c3"] }
-esp-backtrace = { version = "0.14.0", features = ["esp32c3", "panic-handler", "println"] }
-esp-storage = { version = "0.3.0", features = ["esp32c3", "nor-flash"] }
-esp-alloc = { version = "0.5.0" }
-esp-println = { version = "0.12.0", features = ["esp32c3", "log"] }
-esp-wifi = { version = "0.11.0", features = ["esp32c3", "ble"] }
-
-# FIXED: Added arch-riscv32 so embassy actually compiles
-embassy-executor = { version = "0.6.0", features = ["arch-riscv32", "executor-thread"] }
-embassy-time = { version = "0.3.0" }
-bt-hci = { version = "0.3.0" }
-rand_core = { version = "0.6.0", default-features = false }
+# Let RMK pull the exact esp-hal versions it wants under the hood
+rmk = { version = "0.8.2", features = ["esp32c3_ble", "async_matrix"] }
 
 [build-dependencies]
 xz2 = "0.1.7"
@@ -35,10 +21,6 @@ name = "cheapino_w"
 test = false
 bench = false
 
-[profile.dev.package.esp-storage]
-opt-level = 3
-[profile.dev]
-opt-level = "s"
 [profile.release]
 codegen-units = 1
 debug = 2

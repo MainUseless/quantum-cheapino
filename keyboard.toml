@@ -62,10 +62,6 @@ keymap = [
     ]
 ]
 
-[behavior.morse]
-prior_idle_time = "120ms"
-hold_timeout = "230ms"
-
 [ble]
 enabled = true
 # Seconds of inactivity before entering deep sleep (0 = never)
