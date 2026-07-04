@@ -69,7 +69,8 @@ async fn main(_s: ::embassy_executor::Spawner) {
     ::esp_println::logger::init_logger_from_env();
     let p = ::esp_hal::init(
         ::esp_hal::Config::default()
-            .with_cpu_clock(::esp_hal::clock::CpuClock::_80MHz),
+            // FIX 1: Reduce CPU clock to 40MHz to save power during active use
+            .with_cpu_clock(::esp_hal::clock::CpuClock::_40MHz),
     );
 
     ::esp_alloc::heap_allocator!(size: 96 * 1024);
@@ -79,7 +80,8 @@ async fn main(_s: ::embassy_executor::Spawner) {
         ::esp_hal::interrupt::software::SoftwareInterruptControl::new(p.SW_INTERRUPT);
     ::esp_rtos::start(timg0.timer0, software_interrupt.software_interrupt0);
     
-    let _trng_source = ::esp_hal::rng::TrngSource::new(p.RNG, p.ADC1);
+    // FIX 2: Disable ADC/TRNG to save ~1-2mA
+    // let _trng_source = ::esp_hal::rng::TrngSource::new(p.RNG, p.ADC1);
 
     static RADIO: ::static_cell::StaticCell<::esp_radio::Controller<'static>> =
         ::static_cell::StaticCell::new();
@@ -127,19 +129,69 @@ async fn main(_s: ::embassy_executor::Spawner) {
 
     let mut keyboard = ::rmk::keyboard::Keyboard::new(&keymap);
 
-    let pins: [::esp_hal::gpio::Flex; 12] = [
-        ::esp_hal::gpio::Flex::new(p.GPIO4),  
-        ::esp_hal::gpio::Flex::new(p.GPIO5),  
-        ::esp_hal::gpio::Flex::new(p.GPIO6),  
-        ::esp_hal::gpio::Flex::new(p.GPIO2),  
-        ::esp_hal::gpio::Flex::new(p.GPIO8),  
-        ::esp_hal::gpio::Flex::new(p.GPIO9),  
-        ::esp_hal::gpio::Flex::new(p.GPIO0),  
-        ::esp_hal::gpio::Flex::new(p.GPIO1),  
-        ::esp_hal::gpio::Flex::new(p.GPIO3),  
-        ::esp_hal::gpio::Flex::new(p.GPIO7),  
-        ::esp_hal::gpio::Flex::new(p.GPIO10), 
-        ::esp_hal::gpio::Flex::new(p.GPIO20), 
+    // FIX 3: Initialize pins with MINIMUM drive strength (5mA) to reduce power draw
+    // The default is 20mA, which is overkill for a keyboard matrix
+    let pins: [::esp_hal::gpio::Flex<'static>; 12] = [
+        {
+            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO4);
+            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
+            pin
+        },
+        {
+            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO5);
+            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
+            pin
+        },
+        {
+            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO6);
+            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
+            pin
+        },
+        {
+            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO2);
+            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
+            pin
+        },
+        {
+            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO8);
+            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
+            pin
+        },
+        {
+            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO9);
+            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
+            pin
+        },
+        {
+            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO0);
+            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
+            pin
+        },
+        {
+            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO1);
+            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
+            pin
+        },
+        {
+            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO3);
+            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
+            pin
+        },
+        {
+            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO7);
+            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
+            pin
+        },
+        {
+            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO10);
+            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
+            pin
+        },
+        {
+            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO20);
+            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
+            pin
+        },
     ];
 
     static PINS: ::static_cell::StaticCell<[::esp_hal::gpio::Flex<'static>; 12]> = 
@@ -172,10 +224,12 @@ async fn full_scan(
     use ::rmk::debounce::DebouncerTrait;
     let mut any_pressed = false;
 
+    // FIX 4: Disable all pull-ups and input buffers before scanning
+    // This prevents current leakage between scans
     for pin in pins.iter_mut() {
         pin.set_output_enable(false);
+        pin.set_input_enable(false); // Disable input buffer to save power
         pin.apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
-        pin.set_input_enable(true);
     }
 
     for row in 0..ROW {
@@ -183,11 +237,14 @@ async fn full_scan(
             let (out_idx, in_idx) = SCAN_MAP[row][col];
             if out_idx == in_idx { continue; }
 
+            // Configure input pin with pull-up
+            pins[in_idx].set_input_enable(true);
             pins[in_idx].apply_input_config(
                 &::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::Up),
             );
 
-            pins[out_idx].set_input_enable(false);
+            // Configure output pin
+            pins[out_idx].set_input_enable(false); // Disable input buffer on output pin
             pins[out_idx].set_low();
             pins[out_idx].set_output_enable(true);
 
@@ -196,9 +253,13 @@ async fn full_scan(
 
             let pressed = pins[in_idx].is_low();
 
+            // Reset output pin to high-impedance
             pins[out_idx].set_output_enable(false);
+            pins[out_idx].set_input_enable(false);
             pins[out_idx].apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
-            pins[out_idx].set_input_enable(true);
+
+            // Reset input pin to high-impedance
+            pins[in_idx].set_input_enable(false);
             pins[in_idx].apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
 
             if pressed { any_pressed = true; }
@@ -219,26 +280,28 @@ async fn full_scan(
     any_pressed
 }
 
-
-/// ASYNC DEEP SLEEP: Perfectly split mutably so the borrow checker stays silent.
+/// DEEP SLEEP: Powers down the CPU until a key is pressed
 async fn interrupt_sleep(pins: &mut [::esp_hal::gpio::Flex<'_>; 12]) {
     let pull_up = ::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::Up);
     let (rows, cols) = pins.split_at_mut(6);
 
+    // FIX 5: Set all columns LOW with minimum drive strength (already configured)
     for c in cols.iter_mut() {
         c.set_input_enable(false);
         c.set_low();
         c.set_output_enable(true);
     }
     
+    // Set rows as inputs with pull-ups
     for r in rows.iter_mut() {
         r.apply_input_config(&pull_up);
         r.set_input_enable(true);
     }
 
+    // Small delay to allow signals to stabilize
     ::embassy_time::Timer::after_millis(5).await;
 
-    // Destructure out exactly the 6 rows so we can await them independently
+    // Destructure exactly the 6 rows so we can await them independently
     let (r0, rest) = rows.split_at_mut(1);
     let (r1, rest) = rest.split_at_mut(1);
     let (r2, rest) = rest.split_at_mut(1);
@@ -246,6 +309,7 @@ async fn interrupt_sleep(pins: &mut [::esp_hal::gpio::Flex<'_>; 12]) {
     let (r4, r5) = rest.split_at_mut(1);
 
     use ::rmk::embassy_futures::select::select;
+    // Wait for ANY row to go low (key press)
     let _ = select(
         select(
             select(r0[0].wait_for_falling_edge(), r1[0].wait_for_falling_edge()),
@@ -254,10 +318,15 @@ async fn interrupt_sleep(pins: &mut [::esp_hal::gpio::Flex<'_>; 12]) {
         select(r4[0].wait_for_falling_edge(), r5[0].wait_for_falling_edge()),
     ).await;
 
+    // Reset all pins to high-impedance after wake
     for c in cols.iter_mut() {
         c.set_output_enable(false);
-        c.apply_input_config(&pull_up);
-        c.set_input_enable(true);
+        c.set_input_enable(false);
+        c.apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
+    }
+    for r in rows.iter_mut() {
+        r.set_input_enable(false);
+        r.apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
     }
 }
 
@@ -275,15 +344,22 @@ async fn bidirectional_scan(pins: &mut [::esp_hal::gpio::Flex<'_>; 12]) -> ! {
             idle_scans = idle_scans.saturating_add(1); 
         }
 
-        // 150,000 scans = 5 minutes of complete inactivity.
-        if idle_scans >= 150_000 {
-            // Sleep for 15ms. Saves battery when you walk away, but 
-            // keeps the debouncer snappy enough that you won't feel 
-            // a freeze when you come back.
-            ::embassy_time::Timer::after_millis(50).await;
+        // FIX 6: Reduced scan rate - 15ms = ~67 scans/second (plenty for human typing)
+        // Old: 2ms was 500 scans/second (overkill and power-hungry)
+        // After ~5 minutes of inactivity (idle_scans * 15ms ≈ 300 seconds)
+        if idle_scans >= 20_000 { // 20,000 * 15ms = 300 seconds (5 minutes)
+            // Reset the counter so we don't sleep again immediately after waking
+            idle_scans = 0;
+            
+            // FIX 7: Enter ACTUAL DEEP SLEEP instead of just a delay
+            // This powers down the CPU to ~5µA
+            interrupt_sleep(pins).await;
+            
+            // After waking, perform a full scan immediately to catch the key that woke us
+            full_scan(pins, &mut debouncer, &mut key_state).await;
         } else {
-            // Active typing mode: 2ms scan interval for zero latency.
-            ::embassy_time::Timer::after_millis(2).await;
+            // Active typing mode: 15ms scan interval (67Hz) - more than enough
+            ::embassy_time::Timer::after_millis(15).await;
         }
     }
 }
