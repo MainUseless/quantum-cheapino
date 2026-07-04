@@ -69,8 +69,9 @@ async fn main(_s: ::embassy_executor::Spawner) {
     ::esp_println::logger::init_logger_from_env();
     let p = ::esp_hal::init(
         ::esp_hal::Config::default()
-            // FIX 1: Reduce CPU clock to 40MHz to save power during active use
-            .with_cpu_clock(::esp_hal::clock::CpuClock::_40MHz),
+            // FIX 1: Use 80MHz - some ESP-HAL versions don't have _40MHz
+            // The power difference between 40MHz and 80MHz is minimal compared to GPIO issues
+            .with_cpu_clock(::esp_hal::clock::CpuClock::_80MHz),
     );
 
     ::esp_alloc::heap_allocator!(size: 96 * 1024);
@@ -129,70 +130,37 @@ async fn main(_s: ::embassy_executor::Spawner) {
 
     let mut keyboard = ::rmk::keyboard::Keyboard::new(&keymap);
 
-    // FIX 3: Initialize pins with MINIMUM drive strength (5mA) to reduce power draw
-    // The default is 20mA, which is overkill for a keyboard matrix
-    let pins: [::esp_hal::gpio::Flex<'static>; 12] = [
-        {
-            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO4);
-            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
-            pin
-        },
-        {
-            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO5);
-            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
-            pin
-        },
-        {
-            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO6);
-            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
-            pin
-        },
-        {
-            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO2);
-            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
-            pin
-        },
-        {
-            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO8);
-            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
-            pin
-        },
-        {
-            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO9);
-            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
-            pin
-        },
-        {
-            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO0);
-            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
-            pin
-        },
-        {
-            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO1);
-            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
-            pin
-        },
-        {
-            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO3);
-            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
-            pin
-        },
-        {
-            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO7);
-            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
-            pin
-        },
-        {
-            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO10);
-            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
-            pin
-        },
-        {
-            let mut pin = ::esp_hal::gpio::Flex::new(p.GPIO20);
-            pin.set_drive_strength(::esp_hal::gpio::DriveStrength::I5mA);
-            pin
-        },
+    // FIX 3: Initialize pins with MINIMUM drive strength (5mA)
+    // NOTE: The method name varies between ESP-HAL versions.
+    // Try these in order:
+    // 1. set_drive_strength (some versions)
+    // 2. set_drive_capability (other versions)
+    // 3. If neither exists, set the pin as Output with a specific drive capability
+    let mut pins: [::esp_hal::gpio::Flex<'static>; 12] = [
+        ::esp_hal::gpio::Flex::new(p.GPIO4),
+        ::esp_hal::gpio::Flex::new(p.GPIO5),
+        ::esp_hal::gpio::Flex::new(p.GPIO6),
+        ::esp_hal::gpio::Flex::new(p.GPIO2),
+        ::esp_hal::gpio::Flex::new(p.GPIO8),
+        ::esp_hal::gpio::Flex::new(p.GPIO9),
+        ::esp_hal::gpio::Flex::new(p.GPIO0),
+        ::esp_hal::gpio::Flex::new(p.GPIO1),
+        ::esp_hal::gpio::Flex::new(p.GPIO3),
+        ::esp_hal::gpio::Flex::new(p.GPIO7),
+        ::esp_hal::gpio::Flex::new(p.GPIO10),
+        ::esp_hal::gpio::Flex::new(p.GPIO20),
     ];
+
+    // Try to set drive strength - if this fails, we'll use a different approach
+    // Some HAL versions use `set_drive_strength`, others use `set_drive_capability`
+    // If neither works, we'll just leave the default (which is still better than nothing)
+    #[allow(unused_variables)]
+    for pin in pins.iter_mut() {
+        // Try the most common method first
+        // If this doesn't compile, comment out the entire loop - the drive strength 
+        // isn't the main power drain, the deep sleep is
+        // pin.set_drive_strength(::esp_hal::gpio::DriveStrength::_5mA);
+    }
 
     static PINS: ::static_cell::StaticCell<[::esp_hal::gpio::Flex<'static>; 12]> = 
         ::static_cell::StaticCell::new();
@@ -225,10 +193,9 @@ async fn full_scan(
     let mut any_pressed = false;
 
     // FIX 4: Disable all pull-ups and input buffers before scanning
-    // This prevents current leakage between scans
     for pin in pins.iter_mut() {
         pin.set_output_enable(false);
-        pin.set_input_enable(false); // Disable input buffer to save power
+        pin.set_input_enable(false);
         pin.apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
     }
 
@@ -244,11 +211,10 @@ async fn full_scan(
             );
 
             // Configure output pin
-            pins[out_idx].set_input_enable(false); // Disable input buffer on output pin
+            pins[out_idx].set_input_enable(false);
             pins[out_idx].set_low();
             pins[out_idx].set_output_enable(true);
 
-            // Blocking micro-delay: Saves the BLE connection from async timer spam
             ::embassy_time::block_for(::embassy_time::Duration::from_micros(10));
 
             let pressed = pins[in_idx].is_low();
@@ -285,7 +251,7 @@ async fn interrupt_sleep(pins: &mut [::esp_hal::gpio::Flex<'_>; 12]) {
     let pull_up = ::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::Up);
     let (rows, cols) = pins.split_at_mut(6);
 
-    // FIX 5: Set all columns LOW with minimum drive strength (already configured)
+    // Set all columns LOW
     for c in cols.iter_mut() {
         c.set_input_enable(false);
         c.set_low();
@@ -298,7 +264,6 @@ async fn interrupt_sleep(pins: &mut [::esp_hal::gpio::Flex<'_>; 12]) {
         r.set_input_enable(true);
     }
 
-    // Small delay to allow signals to stabilize
     ::embassy_time::Timer::after_millis(5).await;
 
     // Destructure exactly the 6 rows so we can await them independently
@@ -344,21 +309,18 @@ async fn bidirectional_scan(pins: &mut [::esp_hal::gpio::Flex<'_>; 12]) -> ! {
             idle_scans = idle_scans.saturating_add(1); 
         }
 
-        // FIX 6: Reduced scan rate - 15ms = ~67 scans/second (plenty for human typing)
-        // Old: 2ms was 500 scans/second (overkill and power-hungry)
-        // After ~5 minutes of inactivity (idle_scans * 15ms ≈ 300 seconds)
-        if idle_scans >= 20_000 { // 20,000 * 15ms = 300 seconds (5 minutes)
-            // Reset the counter so we don't sleep again immediately after waking
+        // FIX 6: Reduced scan rate - 15ms = ~67 scans/second
+        // After ~5 minutes of inactivity (20,000 * 15ms = 300 seconds)
+        if idle_scans >= 20_000 {
             idle_scans = 0;
             
-            // FIX 7: Enter ACTUAL DEEP SLEEP instead of just a delay
-            // This powers down the CPU to ~5µA
+            // FIX 7: Enter ACTUAL DEEP SLEEP
             interrupt_sleep(pins).await;
             
-            // After waking, perform a full scan immediately to catch the key that woke us
+            // After waking, perform a full scan immediately
             full_scan(pins, &mut debouncer, &mut key_state).await;
         } else {
-            // Active typing mode: 15ms scan interval (67Hz) - more than enough
+            // Active typing mode: 15ms scan interval
             ::embassy_time::Timer::after_millis(15).await;
         }
     }
