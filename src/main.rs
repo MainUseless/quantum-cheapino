@@ -66,7 +66,7 @@ impl rand_core::CryptoRng for DummyRng {}
 
 #[esp_rtos::main]
 async fn main(_s: ::embassy_executor::Spawner) {
-    ::esp_println::logger::init_logger_from_env();
+    // ::esp_println::logger::init_logger_from_env();
     let p = ::esp_hal::init(
         ::esp_hal::Config::default()
             // FIX 1: Use 80MHz - some ESP-HAL versions don't have _40MHz
@@ -246,53 +246,35 @@ async fn full_scan(
     any_pressed
 }
 
-/// DEEP SLEEP: Powers down the CPU until a key is pressed
 async fn interrupt_sleep(pins: &mut [::esp_hal::gpio::Flex<'_>; 12]) {
-    let pull_up = ::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::Up);
-    let (rows, cols) = pins.split_at_mut(6);
-
-    // Set all columns LOW
-    for c in cols.iter_mut() {
-        c.set_input_enable(false);
-        c.set_low();
-        c.set_output_enable(true);
-    }
-    
-    // Set rows as inputs with pull-ups
-    for r in rows.iter_mut() {
-        r.apply_input_config(&pull_up);
-        r.set_input_enable(true);
+    // 1. Set ALL 12 pins to a completely safe, non-driving state: Input with Pull-Up
+    for pin in pins.iter_mut() {
+        pin.set_output_enable(false);
+        pin.apply_input_config(
+            &::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::Up)
+        );
+        pin.set_input_enable(true);
     }
 
+    // 2. Give the electrical lines a moment to pull high cleanly
     ::embassy_time::Timer::after_millis(5).await;
 
-    // Destructure exactly the 6 rows so we can await them independently
-    let (r0, rest) = rows.split_at_mut(1);
-    let (r1, rest) = rest.split_at_mut(1);
-    let (r2, rest) = rest.split_at_mut(1);
-    let (r3, rest) = rest.split_at_mut(1);
-    let (r4, r5) = rest.split_at_mut(1);
+    // 3. Wait for ANY pin to drop low (a key press bridging a pin to another line)
+    // We split them safely to allow multiple async selections without driver conflicts
+    let (p0_3, rest) = pins.split_at_mut(4);
+    let (p4_7, p8_11) = rest.split_at_mut(4);
 
     use ::rmk::embassy_futures::select::select;
-    // Wait for ANY row to go low (key press)
-    let _ = select(
+    select(
         select(
-            select(r0[0].wait_for_falling_edge(), r1[0].wait_for_falling_edge()),
-            select(r2[0].wait_for_falling_edge(), r3[0].wait_for_falling_edge()),
+            select(p0_3[0].wait_for_falling_edge(), p0_3[1].wait_for_falling_edge()),
+            select(p0_3[2].wait_for_falling_edge(), p0_3[3].wait_for_falling_edge()),
         ),
-        select(r4[0].wait_for_falling_edge(), r5[0].wait_for_falling_edge()),
+        select(
+            select(p4_7[0].wait_for_falling_edge(), p4_7[1].wait_for_falling_edge()),
+            select(p8_11[0].wait_for_falling_edge(), p8_11[1].wait_for_falling_edge()),
+        )
     ).await;
-
-    // Reset all pins to high-impedance after wake
-    for c in cols.iter_mut() {
-        c.set_output_enable(false);
-        c.set_input_enable(false);
-        c.apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
-    }
-    for r in rows.iter_mut() {
-        r.set_input_enable(false);
-        r.apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
-    }
 }
 
 async fn bidirectional_scan(pins: &mut [::esp_hal::gpio::Flex<'_>; 12]) -> ! {
