@@ -15,6 +15,7 @@ rmk = { version = "0.7.0", default-features = false, features = [
     "esp32c3_ble",
     "log",
     "storage",
+    "async_matrix"
 ] }
 embassy-executor = { version = "0.7.0" }
 esp-backtrace = { version = "0.15", features = [
