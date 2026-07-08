@@ -3,7 +3,6 @@
 
 use esp_alloc as _;
 use esp_backtrace as _;
-use core::future::Future;
 
 ::esp_bootloader_esp_idf::esp_app_desc!();
 include!(concat!(env!("OUT_DIR"), "/config_generated.rs"));
@@ -67,170 +66,182 @@ impl rand_core::RngCore for DummyRng {
 impl rand_core::CryptoRng for DummyRng {}
 
 // ================================================================
-// CUSTOM DUPLEX MATRIX IMPLEMENTATION
+// SCANNER TASK
 // ================================================================
 
-/// A custom matrix for Japanese duplex matrix scanning
-pub struct DuplexMatrix<'a> {
-    pins: &'a mut [::esp_hal::gpio::Flex<'static>; 12],
-    debouncer: ::rmk::debounce::default_debouncer::DefaultDebouncer<ROW, COL>,
-    key_states: [[::rmk::matrix::KeyState; COL]; ROW],
-    idle_scans: u32,
-}
+#[embassy_executor::task]
+async fn scanner_task(pins: &'static mut [::esp_hal::gpio::Flex<'static>; 12]) {
+    use ::rmk::debounce::DebouncerTrait;
+    use ::rmk::embassy_futures::select::select;
+    
+    let mut debouncer = ::rmk::debounce::default_debouncer::DefaultDebouncer::<ROW, COL>::new();
+    let mut key_states = [[::rmk::matrix::KeyState::new(); COL]; ROW];
+    let mut idle_scans: u32 = 0;
+    let mut ble_connected = true;
 
-impl<'a> DuplexMatrix<'a> {
-    pub fn new(pins: &'a mut [::esp_hal::gpio::Flex<'static>; 12]) -> Self {
-        Self {
-            pins,
-            debouncer: ::rmk::debounce::default_debouncer::DefaultDebouncer::<ROW, COL>::new(),
-            key_states: [[::rmk::matrix::KeyState::new(); COL]; ROW],
-            idle_scans: 0,
-        }
-    }
-
-    /// Perform a full scan of the duplex matrix
-    async fn full_scan(&mut self) -> bool {
-        use ::rmk::debounce::DebouncerTrait;
-        let mut any_pressed = false;
-
-        // Disable all pull-ups and input buffers before scanning
-        for pin in self.pins.iter_mut() {
-            pin.set_output_enable(false);
-            pin.set_input_enable(false);
-            pin.apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
-        }
-
-        for row in 0..ROW {
-            for col in 0..COL {
-                let (out_idx, in_idx) = SCAN_MAP[row][col];
-                if out_idx == in_idx { continue; }
-
-                // Configure input pin with pull-up
-                self.pins[in_idx].set_input_enable(true);
-                self.pins[in_idx].apply_input_config(
-                    &::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::Up),
-                );
-
-                // Configure output pin
-                self.pins[out_idx].set_input_enable(false);
-                self.pins[out_idx].set_low();
-                self.pins[out_idx].set_output_enable(true);
-
-                // Small delay to allow signal to stabilize
-                ::embassy_time::block_for(::embassy_time::Duration::from_micros(10));
-
-                let pressed = self.pins[in_idx].is_low();
-
-                // Reset output pin to high-impedance
-                self.pins[out_idx].set_output_enable(false);
-                self.pins[out_idx].set_input_enable(false);
-                self.pins[out_idx].apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
-
-                // Reset input pin to high-impedance
-                self.pins[in_idx].set_input_enable(false);
-                self.pins[in_idx].apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
-
-                if pressed { any_pressed = true; }
-
-                let debounce_state = self.debouncer.detect_change_with_debounce(
-                    row, col, pressed, &self.key_states[row][col],
-                );
-
-                if let ::rmk::debounce::DebounceState::Debounced = debounce_state {
-                    self.key_states[row][col].toggle_pressed();
-                    let event = ::rmk::event::KeyboardEvent::key(
-                        row as u8, col as u8, self.key_states[row][col].pressed,
-                    );
-                    ::rmk::channel::KEY_EVENT_CHANNEL.send(event).await;
-                }
-            }
-        }
-        any_pressed
-    }
-
-    /// Enter deep sleep to save power
-    async fn deep_sleep(&mut self) {
-        use ::rmk::embassy_futures::select::select;
-        let pull_up = ::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::Up);
-        let (rows, cols) = self.pins.split_at_mut(6);
-
-        // Configure columns as outputs LOW
-        for c in cols.iter_mut() {
-            c.set_input_enable(false);
-            c.set_low();
-            c.set_output_enable(true);
-        }
+    loop {
+        // --- Perform a full scan ---
+        let any_pressed = full_scan(pins, &mut debouncer, &mut key_states).await;
         
-        // Configure rows as inputs with pull-ups
-        for r in rows.iter_mut() {
-            r.apply_input_config(&pull_up);
-            r.set_input_enable(true);
-        }
-
-        ::embassy_time::Timer::after_millis(5).await;
-
-        // Split rows into pairs to avoid borrow checker issues
-        let (r0, rest) = rows.split_at_mut(1);
-        let (r1, rest) = rest.split_at_mut(1);
-        let (r2, rest) = rest.split_at_mut(1);
-        let (r3, rest) = rest.split_at_mut(1);
-        let (r4, r5) = rest.split_at_mut(1);
-
-        // Wait for ANY row to go low (key press)
-        let _ = select(
-            select(
-                select(r0[0].wait_for_falling_edge(), r1[0].wait_for_falling_edge()),
-                select(r2[0].wait_for_falling_edge(), r3[0].wait_for_falling_edge()),
-            ),
-            select(r4[0].wait_for_falling_edge(), r5[0].wait_for_falling_edge()),
-        ).await;
-
-        // Reset all pins to high-impedance after wake
-        for c in cols.iter_mut() {
-            c.set_output_enable(false);
-            c.set_input_enable(false);
-            c.apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
-        }
-        for r in rows.iter_mut() {
-            r.set_input_enable(false);
-            r.apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
-        }
-    }
-}
-
-// ================================================================
-// IMPLEMENT INPUTDEVICE FOR DUPLEXMATRIX
-// ================================================================
-
-impl<'a> ::rmk::input_device::InputDevice for DuplexMatrix<'a> {
-    /// The main method called by RMK's keyboard runtime
-    async fn read_event(&mut self) -> ::rmk::event::Event {
-        // Perform a full scan
-        let any_pressed = self.full_scan().await;
-        
-        // Track idle time
+        // --- Track idle time ---
         if any_pressed {
-            self.idle_scans = 0;
+            idle_scans = 0;
         } else {
-            self.idle_scans = self.idle_scans.saturating_add(1);
+            idle_scans = idle_scans.saturating_add(1);
         }
 
-        // If we've been idle for ~5 minutes (20,000 scans * 15ms = 300s)
-        // Enter deep sleep to save power
-        if self.idle_scans >= 20_000 {
-            self.idle_scans = 0;
+        // --- If idle for ~5 minutes, enter deep sleep ---
+        if idle_scans >= 20_000 {
+            idle_scans = 0;
             
-            // Enter deep sleep - this will pause the async function
-            // and wake when a key is pressed
-            self.deep_sleep().await;
+            ::esp_println::println!("[POWER] Entering deep sleep...");
+            
+            // Disconnect BLE before sleeping
+            if ble_connected {
+                ::esp_println::println!("[POWER] Disconnecting BLE...");
+                let _ = ::rmk::ble::disconnect().await;
+                ble_connected = false;
+                ::embassy_time::Timer::after_millis(100).await;
+            }
+            
+            // Enter deep sleep
+            deep_sleep(pins).await;
+            
+            ::esp_println::println!("[POWER] Woke up!");
+            
+            // Reconnect BLE after waking
+            if !ble_connected {
+                ::esp_println::println!("[POWER] Reconnecting BLE...");
+                let _ = ::rmk::ble::connect().await;
+                ble_connected = true;
+                ::embassy_time::Timer::after_millis(100).await;
+            }
             
             // After waking, do a full scan to catch the key that woke us
-            self.full_scan().await;
+            full_scan(pins, &mut debouncer, &mut key_states).await;
+        } else {
+            // Active mode: scan every 15ms
+            ::embassy_time::Timer::after_millis(15).await;
         }
-        
-        // Return an empty event - RMK will poll the KEY_EVENT_CHANNEL
-        // for actual key events
-        ::rmk::event::Event::None
+    }
+}
+
+// ================================================================
+// FULL SCAN
+// ================================================================
+
+async fn full_scan(
+    pins: &mut [::esp_hal::gpio::Flex<'_>; 12],
+    debouncer: &mut ::rmk::debounce::default_debouncer::DefaultDebouncer<ROW, COL>,
+    key_states: &mut [[::rmk::matrix::KeyState; COL]; ROW],
+) -> bool {
+    use ::rmk::debounce::DebouncerTrait;
+    let mut any_pressed = false;
+
+    // Disable all pull-ups and input buffers before scanning
+    for pin in pins.iter_mut() {
+        pin.set_output_enable(false);
+        pin.set_input_enable(false);
+        pin.apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
+    }
+
+    for row in 0..ROW {
+        for col in 0..COL {
+            let (out_idx, in_idx) = SCAN_MAP[row][col];
+            if out_idx == in_idx { continue; }
+
+            // Configure input pin with pull-up
+            pins[in_idx].set_input_enable(true);
+            pins[in_idx].apply_input_config(
+                &::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::Up),
+            );
+
+            // Configure output pin
+            pins[out_idx].set_input_enable(false);
+            pins[out_idx].set_low();
+            pins[out_idx].set_output_enable(true);
+
+            // Small delay to allow signal to stabilize
+            ::embassy_time::block_for(::embassy_time::Duration::from_micros(10));
+
+            let pressed = pins[in_idx].is_low();
+
+            // Reset output pin to high-impedance
+            pins[out_idx].set_output_enable(false);
+            pins[out_idx].set_input_enable(false);
+            pins[out_idx].apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
+
+            // Reset input pin to high-impedance
+            pins[in_idx].set_input_enable(false);
+            pins[in_idx].apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
+
+            if pressed { any_pressed = true; }
+
+            let debounce_state = debouncer.detect_change_with_debounce(
+                row, col, pressed, &key_states[row][col],
+            );
+
+            if let ::rmk::debounce::DebounceState::Debounced = debounce_state {
+                key_states[row][col].toggle_pressed();
+                let event = ::rmk::event::KeyboardEvent::key(
+                    row as u8, col as u8, key_states[row][col].pressed,
+                );
+                ::rmk::channel::KEY_EVENT_CHANNEL.send(event).await;
+            }
+        }
+    }
+    any_pressed
+}
+
+// ================================================================
+// DEEP SLEEP
+// ================================================================
+
+async fn deep_sleep(pins: &mut [::esp_hal::gpio::Flex<'_>; 12]) {
+    use ::rmk::embassy_futures::select::select;
+    let pull_up = ::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::Up);
+    let (rows, cols) = pins.split_at_mut(6);
+
+    // Configure columns as outputs LOW
+    for c in cols.iter_mut() {
+        c.set_input_enable(false);
+        c.set_low();
+        c.set_output_enable(true);
+    }
+    
+    // Configure rows as inputs with pull-ups
+    for r in rows.iter_mut() {
+        r.apply_input_config(&pull_up);
+        r.set_input_enable(true);
+    }
+
+    ::embassy_time::Timer::after_millis(5).await;
+
+    // Split rows into pairs to avoid borrow checker issues
+    let (r0, rest) = rows.split_at_mut(1);
+    let (r1, rest) = rest.split_at_mut(1);
+    let (r2, rest) = rest.split_at_mut(1);
+    let (r3, rest) = rest.split_at_mut(1);
+    let (r4, r5) = rest.split_at_mut(1);
+
+    // Wait for ANY row to go low (key press)
+    let _ = select(
+        select(
+            select(r0[0].wait_for_falling_edge(), r1[0].wait_for_falling_edge()),
+            select(r2[0].wait_for_falling_edge(), r3[0].wait_for_falling_edge()),
+        ),
+        select(r4[0].wait_for_falling_edge(), r5[0].wait_for_falling_edge()),
+    ).await;
+
+    // Reset all pins to high-impedance after wake
+    for c in cols.iter_mut() {
+        c.set_output_enable(false);
+        c.set_input_enable(false);
+        c.apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
+    }
+    for r in rows.iter_mut() {
+        r.set_input_enable(false);
+        r.apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
     }
 }
 
@@ -301,10 +312,9 @@ async fn main(_s: ::embassy_executor::Spawner) {
     ).await;
 
     // ================================================================
-    // CREATE THE DUPLEX MATRIX
+    // CREATE PINS AND START SCANNER TASK
     // ================================================================
     
-    // Create the pins for the matrix (12 pins for 6x6 duplex matrix)
     let pins: [::esp_hal::gpio::Flex<'static>; 12] = [
         ::esp_hal::gpio::Flex::new(p.GPIO4),  
         ::esp_hal::gpio::Flex::new(p.GPIO5),  
@@ -324,20 +334,14 @@ async fn main(_s: ::embassy_executor::Spawner) {
         ::static_cell::StaticCell::new();
     let pins_ref = PINS.init(pins);
 
-    // Create the duplex matrix
-    let matrix = DuplexMatrix::new(pins_ref);
-    
-    // ================================================================
-    // CREATE THE KEYBOARD
-    // ================================================================
-    
-    // Create the keyboard with the keymap
-    let mut keyboard = ::rmk::keyboard::Keyboard::new_with_driver(&keymap, matrix);
+    _s.spawn(scanner_task(pins_ref)).unwrap();
 
     // ================================================================
-    // RUN THE KEYBOARD
+    // CREATE AND RUN THE KEYBOARD
     // ================================================================
     
+    let mut keyboard = ::rmk::keyboard::Keyboard::new(&keymap);
+
     use ::rmk::input_device::Runnable;
     ::rmk::embassy_futures::join::join(
         keyboard.run(),
