@@ -71,15 +71,14 @@ impl rand_core::CryptoRng for DummyRng {}
 // ================================================================
 
 /// A custom matrix for Japanese duplex matrix scanning
-/// This implements both InputDevice (required by MatrixTrait) and MatrixTrait
-pub struct DuplexMatrix<'a, const ROW: usize, const COL: usize> {
+pub struct DuplexMatrix<'a> {
     pins: &'a mut [::esp_hal::gpio::Flex<'static>; 12],
     debouncer: ::rmk::debounce::default_debouncer::DefaultDebouncer<ROW, COL>,
     key_states: [[::rmk::matrix::KeyState; COL]; ROW],
     idle_scans: u32,
 }
 
-impl<'a, const ROW: usize, const COL: usize> DuplexMatrix<'a, ROW, COL> {
+impl<'a> DuplexMatrix<'a> {
     pub fn new(pins: &'a mut [::esp_hal::gpio::Flex<'static>; 12]) -> Self {
         Self {
             pins,
@@ -203,42 +202,35 @@ impl<'a, const ROW: usize, const COL: usize> DuplexMatrix<'a, ROW, COL> {
 // IMPLEMENT INPUTDEVICE FOR DUPLEXMATRIX
 // ================================================================
 
-impl<'a, const ROW: usize, const COL: usize> ::rmk::input_device::InputDevice
-    for DuplexMatrix<'a, ROW, COL>
-{
-    type KeyEventFuture<'f> = impl Future<Output = Option<::rmk::event::KeyboardEvent>> + 'f where Self: 'f;
-
-    /// This is the main method called by RMK's keyboard runtime
-    /// It should return the next key event, or None if no event
-    fn read_key_event<'f>(&'f mut self) -> Self::KeyEventFuture<'f> {
-        async move {
-            // Perform a full scan
-            let any_pressed = self.full_scan().await;
-            
-            // Track idle time
-            if any_pressed {
-                self.idle_scans = 0;
-            } else {
-                self.idle_scans = self.idle_scans.saturating_add(1);
-            }
-
-            // If we've been idle for ~5 minutes (20,000 scans * 15ms = 300s)
-            // Enter deep sleep to save power
-            if self.idle_scans >= 20_000 {
-                self.idle_scans = 0;
-                
-                // Enter deep sleep - this will pause the async function
-                // and wake when a key is pressed
-                self.deep_sleep().await;
-                
-                // After waking, do a full scan to catch the key that woke us
-                self.full_scan().await;
-            }
-            
-            // Since we're using the KEY_EVENT_CHANNEL, we don't return events directly
-            // Instead, we return None and let RMK poll the channel
-            None
+impl<'a> ::rmk::input_device::InputDevice for DuplexMatrix<'a> {
+    /// The main method called by RMK's keyboard runtime
+    async fn read_event(&mut self) -> ::rmk::event::Event {
+        // Perform a full scan
+        let any_pressed = self.full_scan().await;
+        
+        // Track idle time
+        if any_pressed {
+            self.idle_scans = 0;
+        } else {
+            self.idle_scans = self.idle_scans.saturating_add(1);
         }
+
+        // If we've been idle for ~5 minutes (20,000 scans * 15ms = 300s)
+        // Enter deep sleep to save power
+        if self.idle_scans >= 20_000 {
+            self.idle_scans = 0;
+            
+            // Enter deep sleep - this will pause the async function
+            // and wake when a key is pressed
+            self.deep_sleep().await;
+            
+            // After waking, do a full scan to catch the key that woke us
+            self.full_scan().await;
+        }
+        
+        // Return an empty event - RMK will poll the KEY_EVENT_CHANNEL
+        // for actual key events
+        ::rmk::event::Event::None
     }
 }
 
@@ -309,7 +301,7 @@ async fn main(_s: ::embassy_executor::Spawner) {
     ).await;
 
     // ================================================================
-    // CREATE THE DUPLEX MATRIX AND KEYBOARD
+    // CREATE THE DUPLEX MATRIX
     // ================================================================
     
     // Create the pins for the matrix (12 pins for 6x6 duplex matrix)
@@ -339,21 +331,8 @@ async fn main(_s: ::embassy_executor::Spawner) {
     // CREATE THE KEYBOARD
     // ================================================================
     
-    // We need to wrap the matrix in a Matrix struct
-    // The Keyboard::new() expects a Matrix, not a direct InputDevice
-    // However, Matrix implements InputDevice if the inner type does
-    
-    // Since DuplexMatrix implements InputDevice, Matrix will also implement InputDevice
-    // But Matrix::new requires row and column pins, which we don't have in a duplex matrix
-    
-    // Option 1: Use DuplexMatrix directly as the input device
-    // We need to spawn a task that drives the matrix
-    
-    // Spawn the matrix scanning task
-    _s.spawn(duplex_matrix_task(matrix)).unwrap();
-
     // Create the keyboard with the keymap
-    let mut keyboard = ::rmk::keyboard::Keyboard::new(&keymap);
+    let mut keyboard = ::rmk::keyboard::Keyboard::new_with_driver(&keymap, matrix);
 
     // ================================================================
     // RUN THE KEYBOARD
@@ -364,20 +343,4 @@ async fn main(_s: ::embassy_executor::Spawner) {
         keyboard.run(),
         ::rmk::run_rmk(&keymap, &stack, &mut storage, rmk_config),
     ).await;
-}
-
-// ================================================================
-// DUPLEX MATRIX TASK
-// ================================================================
-
-#[embassy_executor::task]
-async fn duplex_matrix_task(mut matrix: DuplexMatrix<'static, ROW, COL>) {
-    loop {
-        // Read key events from the matrix
-        // The read_key_event method handles scanning, debouncing, and deep sleep
-        let _ = matrix.read_key_event().await;
-        
-        // Small yield to allow other tasks to run
-        ::embassy_time::Timer::after_millis(1).await;
-    }
 }
