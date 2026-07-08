@@ -72,12 +72,10 @@ impl rand_core::CryptoRng for DummyRng {}
 #[embassy_executor::task]
 async fn scanner_task(pins: &'static mut [::esp_hal::gpio::Flex<'static>; 12]) {
     use ::rmk::debounce::DebouncerTrait;
-    use ::rmk::embassy_futures::select::select;
     
     let mut debouncer = ::rmk::debounce::default_debouncer::DefaultDebouncer::<ROW, COL>::new();
     let mut key_states = [[::rmk::matrix::KeyState::new(); COL]; ROW];
     let mut idle_scans: u32 = 0;
-    let mut ble_connected = true;
 
     loop {
         // --- Perform a full scan ---
@@ -96,26 +94,11 @@ async fn scanner_task(pins: &'static mut [::esp_hal::gpio::Flex<'static>; 12]) {
             
             ::esp_println::println!("[POWER] Entering deep sleep...");
             
-            // Disconnect BLE before sleeping
-            if ble_connected {
-                ::esp_println::println!("[POWER] Disconnecting BLE...");
-                let _ = ::rmk::ble::disconnect().await;
-                ble_connected = false;
-                ::embassy_time::Timer::after_millis(100).await;
-            }
-            
-            // Enter deep sleep
+            // Enter deep sleep - BLE will be disconnected by the stack
+            // when the chip goes to sleep
             deep_sleep(pins).await;
             
             ::esp_println::println!("[POWER] Woke up!");
-            
-            // Reconnect BLE after waking
-            if !ble_connected {
-                ::esp_println::println!("[POWER] Reconnecting BLE...");
-                let _ = ::rmk::ble::connect().await;
-                ble_connected = true;
-                ::embassy_time::Timer::after_millis(100).await;
-            }
             
             // After waking, do a full scan to catch the key that woke us
             full_scan(pins, &mut debouncer, &mut key_states).await;
