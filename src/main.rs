@@ -246,35 +246,62 @@ async fn full_scan(
     any_pressed
 }
 
+/// DEEP SLEEP: Powers down the CPU until a key is pressed
 async fn interrupt_sleep(pins: &mut [::esp_hal::gpio::Flex<'_>; 12]) {
-    // 1. Set ALL 12 pins to a completely safe, non-driving state: Input with Pull-Up
-    for pin in pins.iter_mut() {
-        pin.set_output_enable(false);
-        pin.apply_input_config(
-            &::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::Up)
-        );
-        pin.set_input_enable(true);
+    let pull_up = ::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::Up);
+    
+    // --- Step 1: Split the pins into rows and columns ---
+    let (rows, cols) = pins.split_at_mut(6);
+
+    // --- Step 2: Configure columns as outputs LOW ---
+    for c in cols.iter_mut() {
+        c.set_input_enable(false);
+        c.set_low();
+        c.set_output_enable(true);
+    }
+    
+    // --- Step 3: Configure rows as inputs with pull-ups ---
+    for r in rows.iter_mut() {
+        r.apply_input_config(&pull_up);
+        r.set_input_enable(true);
     }
 
-    // 2. Give the electrical lines a moment to pull high cleanly
+    // --- Step 4: Small delay to stabilize ---
     ::embassy_time::Timer::after_millis(5).await;
 
-    // 3. Wait for ANY pin to drop low (a key press bridging a pin to another line)
-    // We split them safely to allow multiple async selections without driver conflicts
-    let (p0_3, rest) = pins.split_at_mut(4);
-    let (p4_7, p8_11) = rest.split_at_mut(4);
+    // --- Step 5: Wait for ANY row to go low ---
+    // Use split_at_mut to get non-overlapping mutable slices
+    // Each split creates independent slices that can be borrowed separately
+    
+    // Split rows into pairs
+    let (row0, rest) = rows.split_at_mut(1);
+    let (row1, rest) = rest.split_at_mut(1);
+    let (row2, rest) = rest.split_at_mut(1);
+    let (row3, rest) = rest.split_at_mut(1);
+    let (row4, row5) = rest.split_at_mut(1);
 
     use ::rmk::embassy_futures::select::select;
-    select(
+    
+    // Wait for ANY row to go low (key press)
+    // Each row is now a separate slice, so no mutable borrow conflicts
+    let _ = select(
         select(
-            select(p0_3[0].wait_for_falling_edge(), p0_3[1].wait_for_falling_edge()),
-            select(p0_3[2].wait_for_falling_edge(), p0_3[3].wait_for_falling_edge()),
+            select(row0[0].wait_for_falling_edge(), row1[0].wait_for_falling_edge()),
+            select(row2[0].wait_for_falling_edge(), row3[0].wait_for_falling_edge()),
         ),
-        select(
-            select(p4_7[0].wait_for_falling_edge(), p4_7[1].wait_for_falling_edge()),
-            select(p8_11[0].wait_for_falling_edge(), p8_11[1].wait_for_falling_edge()),
-        )
+        select(row4[0].wait_for_falling_edge(), row5[0].wait_for_falling_edge()),
     ).await;
+
+    // --- Step 6: Reset all pins to high-impedance after wake ---
+    for c in cols.iter_mut() {
+        c.set_output_enable(false);
+        c.set_input_enable(false);
+        c.apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
+    }
+    for r in rows.iter_mut() {
+        r.set_input_enable(false);
+        r.apply_input_config(&::esp_hal::gpio::InputConfig::default().with_pull(::esp_hal::gpio::Pull::None));
+    }
 }
 
 async fn bidirectional_scan(pins: &mut [::esp_hal::gpio::Flex<'_>; 12]) -> ! {
