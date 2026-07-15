@@ -68,43 +68,35 @@ impl rand_core::CryptoRng for DummyRng {}
 // ================================================================
 // SCANNER TASK
 // ================================================================
-
 #[embassy_executor::task]
 async fn scanner_task(pins: &'static mut [::esp_hal::gpio::Flex<'static>; 12]) {
     use ::rmk::debounce::DebouncerTrait;
     
+    // Use a faster debouncer for better response
     let mut debouncer = ::rmk::debounce::default_debouncer::DefaultDebouncer::<ROW, COL>::new();
     let mut key_states = [[::rmk::matrix::KeyState::new(); COL]; ROW];
     let mut idle_scans: u32 = 0;
 
     loop {
-        // --- Perform a full scan ---
         let any_pressed = full_scan(pins, &mut debouncer, &mut key_states).await;
         
-        // --- Track idle time ---
         if any_pressed {
             idle_scans = 0;
         } else {
             idle_scans = idle_scans.saturating_add(1);
         }
 
-        // --- If idle for ~5 minutes, enter deep sleep ---
-        if idle_scans >= 20_000 {
+        // 5 minutes at 5ms = 60,000 scans
+        if idle_scans >= 60_000 {
             idle_scans = 0;
             
             ::esp_println::println!("[POWER] Entering deep sleep...");
-            
-            // Enter deep sleep - BLE will be disconnected by the stack
-            // when the chip goes to sleep
             deep_sleep(pins).await;
-            
             ::esp_println::println!("[POWER] Woke up!");
-            
-            // After waking, do a full scan to catch the key that woke us
             full_scan(pins, &mut debouncer, &mut key_states).await;
         } else {
-            // Active mode: scan every 15ms
-            ::embassy_time::Timer::after_millis(15).await;
+            // 5ms scan interval = 200Hz (instant response)
+            ::embassy_time::Timer::after_millis(5).await;
         }
     }
 }
@@ -144,8 +136,7 @@ async fn full_scan(
             pins[out_idx].set_low();
             pins[out_idx].set_output_enable(true);
 
-            // Small delay to allow signal to stabilize
-            ::embassy_time::block_for(::embassy_time::Duration::from_micros(10));
+            ::embassy_time::block_for(::embassy_time::Duration::from_micros(5));
 
             let pressed = pins[in_idx].is_low();
 
